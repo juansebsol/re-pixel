@@ -525,7 +525,7 @@ fn the_fine_detail_model_says_what_it_is_and_its_download_shows_what_it_needs_fi
     assert!(shown.iter().any(|t| t.starts_with("Installing needs about")), "the disk it needs: {shown:?}");
     if cfg!(windows) {
         // A PC: its graphics card's own memory and the PC's.
-        assert!(shown.iter().any(|t| t.starts_with("It runs on a graphics card with at least 8 GB of its own memory")), "the card it needs: {shown:?}");
+        assert!(shown.iter().any(|t| t.starts_with("It runs on a graphics card with at least 4 GB of its own memory")), "the card it needs: {shown:?}");
         assert!(shown.iter().any(|t| t.starts_with("It also needs at least 16 GB of memory in the PC")), "the memory it needs: {shown:?}");
     } else {
         assert!(shown.iter().any(|t| t.starts_with("It runs on the graphics card and needs 16 GB of memory")), "the memory it needs: {shown:?}");

@@ -12,10 +12,10 @@
 //!   Burn (native Metal shaders), the encoder in f32 and the decoder in f16. Graphics card only, on a Mac.
 //! - Off the Mac the transformer runs on Burn instead ([`TransformerEngine::Burn`]), from the same 8-bit weights, for
 //!   graphics cards Candle cannot use; Macs keep Candle, which is a little faster there. Off the Mac the transformer
-//!   takes turns with the VAE on the card ([`Turns`]), so a card with 8 GB of its own is enough. Its activations are
-//!   f32 there, since WGSL has no bf16 ([`LoadedDiffusion::computes_in_bf16`]). RePixel itself still offers the model
-//!   only on a Mac (repixel-inference). `REPIXEL_FINE_DETAIL_ENGINE=burn` or `candle` picks an engine, for comparing
-//!   them.
+//!   takes turns with the VAE on the card ([`Turns`]): it goes to the card a block at a time, and the VAE makes its
+//!   large layers in strips, so a card with 4 GB of its own is enough. Its activations are f32 there, since WGSL has no
+//!   bf16 ([`LoadedDiffusion::computes_in_bf16`]). RePixel offers the model on Windows PCs whose card has that much
+//!   (repixel-inference). `REPIXEL_FINE_DETAIL_ENGINE=burn` or `candle` picks an engine, for comparing them.
 //! - Every call into Burn and Candle is guarded: a GPU failure is an error a person can read, not a crash. Cancel is
 //!   checked between the transformer's blocks and the VAE's stages.
 //! - The network is RePixel's own, written from the published architecture and the weight files' names and shapes;

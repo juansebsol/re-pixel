@@ -49,11 +49,11 @@ Early development. What works today:
   free while it installs, 4.2 GB kept). Keep New detail low for text, faces and documents. What it needs:
   - **On a Mac:** Apple silicon and at least 16 GB of memory. About 40 seconds per 1024-pixel square of the result on
     an Apple M4.
-  - **On a Windows PC:** a graphics card with at least 8 GB of its own memory, and at least 16 GB of memory in the PC.
-    Tested only on an NVIDIA RTX 3070 (8 GB): about 45 seconds per 1024-pixel square of the result, and about
-    2 minutes for the first after RePixel starts. An 8 GB card is close to its limit on that first square, so close
-    games and other heavy apps first. If RePixel cannot read how much memory the card has, it says so and how much
-    is needed. You can then confirm the card has that much and install Fine detail at your own risk (a box in the
+  - **On a Windows PC:** a graphics card with at least 4 GB of its own memory, and at least 16 GB of memory in the PC.
+    Measured on an NVIDIA RTX 3070 (8 GB): about 45 seconds per 1024-pixel square of the result, and about
+    2 minutes for the first after RePixel starts. Smaller, older cards take longer per square; no 4 GB card has been
+    tried yet. Close games and other heavy apps first. If RePixel cannot read how much memory the card has, it says
+    so and how much is needed. You can then confirm the card has that much and install Fine detail at your own risk (a box in the
     download window, or `--accept-unread-card`). A card that is read and has less is refused.
   - **On Linux:** not offered yet; it has not been tested there.
 
@@ -76,7 +76,7 @@ Privacy & Security → Open Anyway.
 On Windows (a preview since 0.2.0), download the `.msi` for your PC from the same page: `x64` for most PCs, `arm64`
 for Windows on ARM. It installs for you alone, without an administrator prompt; the `-portable.zip` runs without
 installing. The installer is not signed yet, so the first time Windows says it protected your PC: choose More info →
-Run anyway. Every model runs there, Fine detail on a graphics card with at least 8 GB of its own memory (above). The
+Run anyway. Every model runs there, Fine detail on a graphics card with at least 4 GB of its own memory (above). The
 preview has run on one PC with an NVIDIA RTX 3070; the ARM build has not run on ARM hardware yet.
 
 ## Build

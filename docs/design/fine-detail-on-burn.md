@@ -106,5 +106,8 @@ per tile measured on this Mac on 2026-12-06.
 - Not run on Linux, or on AMD or Intel cards. On Windows it has run in tests on an RTX 3070 only
   ([2026-12-09-fine-detail-8gb-card-stage-3-round-1.md](../progress/2026-12-09-fine-detail-8gb-card-stage-3-round-1.md)).
 - Offered on Windows since 2026-12-09 on PCs with a graphics card with 8 GB of its own and 16 GB of memory
-  ([2026-12-09-fine-detail-on-pcs.md](../progress/2026-12-09-fine-detail-on-pcs.md)); still refused on Linux.
+  ([2026-12-09-fine-detail-on-pcs.md](../progress/2026-12-09-fine-detail-on-pcs.md)), and with 4 GB since 2026-12-11:
+  taking turns, the transformer goes to the card a block at a time and the VAE makes its large layers in strips
+  ([2026-12-11-fine-detail-4gb-card.md](../progress/2026-12-11-fine-detail-4gb-card.md)); not yet tried on a 4 GB
+  card. Still refused on Linux.
 - Burn's kernel measurements (autotune) are not kept between runs, so each session's first tile pays for them again.

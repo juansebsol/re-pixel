@@ -16,6 +16,12 @@
 //! Large convolutions run in strips of output rows. Autotune times every convolution shape once per run of the app,
 //! including a direct convolution that never wins and takes up to 27 s on a whole 1024-px layer; on strips of 4096
 //! output pixels the first tile's tuning drops from about seven minutes to under one, and a warm tile is no slower.
+//!
+//! On a graphics card with memory of its own, where the transformer takes turns with the VAE ([`Layers::InStrips`]),
+//! what a large convolution reads is made a strip at a time too (the group norm and SiLU before it, the decoder's
+//! doubling, the encoder's padding), and each strip is written into the output as it is made, so a full-size layer is
+//! held about once rather than three or four times over: what lets a card with 4 GB of its own take a 1024-px tile.
+//! It is a little slower and rounds a little differently; a Mac makes each layer whole ([`Layers::Whole`]).
 
 use crate::Fault;
 use crate::config::{LATENT_CHANNELS, VAE_FACTOR};
@@ -33,6 +39,22 @@ const GROUPS: usize = 32;
 const NORM_EPS: f64 = 1e-6;
 /// Queries per step of the middle attention (2048 × 16384 scores in f32 is 128 MB).
 const ATTENTION_CHUNK: usize = 2048;
+/// The most a group norm's statistics read at once, counted in f32: as many groups go in at once as fit. The
+/// decoder's last layers are 256 channels of a 1024-px tile, which in f32 would be 1 GB at once, twice over.
+const NORM_STATS_BYTES: usize = 128 << 20;
+
+/// How the VAE makes a large layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layers {
+    /// Each layer's input made whole, then convolved in strips that are joined: the faster way, holding a full-size
+    /// layer three or four times over at its peak (about 3 GB for a 1024-px tile). Where the card shares the
+    /// computer's memory (a Mac).
+    Whole,
+    /// What a convolution reads made a strip at a time and each strip written into the output in place, so a
+    /// full-size layer is held about once (about 2 GB at the peak for a 1024-px tile): on a graphics card with memory
+    /// of its own. A layer small enough for one strip is made whole either way.
+    InStrips,
+}
 
 struct Conv {
     weight: Tensor<4>,
@@ -41,33 +63,105 @@ struct Conv {
     pad: usize,
 }
 
+/// Rows `a..b` of `x`, `[1, C, H, W]`.
+fn rows(x: &Tensor<4>, a: usize, b: usize) -> Tensor<4> {
+    let [n, c, _, w] = x.dims();
+    x.clone().slice([0..n, 0..c, a..b, 0..w])
+}
+
 impl Conv {
+    /// The convolution of `x`, made in strips that are joined when the output is large.
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let [_, c, h, w] = x.dims();
+        let [_, _, h, w] = x.dims();
+        self.over([h, w], [0, 0], &|a, b| rows(&x, a, b), Layers::Whole)
+    }
+
+    /// Output rows per strip for an input of `[height, width]` with `[right, bottom]` columns and rows of zeros
+    /// added, and the output's height and width.
+    fn strips(&self, [h, w]: [usize; 2], [right, bottom]: [usize; 2]) -> (usize, usize, usize) {
         let k = self.weight.dims()[2];
         let (s, p) = (self.stride, self.pad);
-        let (ho, wo) = ((h + 2 * p - k) / s + 1, (w + 2 * p - k) / s + 1);
-        let rows = (STRIP_PIXELS / wo.max(1)).max(1);
-        if k == 1 || rows >= ho {
-            return conv2d(x, self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [p, p], [1, 1], 1));
+        let (ho, wo) = ((h + bottom + 2 * p - k) / s + 1, (w + right + 2 * p - k) / s + 1);
+        (if k == 1 { ho } else { (STRIP_PIXELS / wo.max(1)).max(1) }, ho, wo)
+    }
+
+    /// Whether `layers` makes this convolution's input a strip at a time: in strips, and where the output takes more
+    /// than one.
+    fn in_strips(&self, layers: Layers, size: [usize; 2], added: [usize; 2]) -> bool {
+        let (rows, ho, _) = self.strips(size, added);
+        layers == Layers::InStrips && rows < ho
+    }
+
+    /// The convolution of SiLU(`norm`(x)). In strips, each strip norms only the rows it reads, with the statistics of
+    /// the whole of `x`.
+    fn after_norm(&self, norm: &Norm, x: &Tensor<4>, layers: Layers) -> Tensor<4> {
+        let [_, _, h, w] = x.dims();
+        if !self.in_strips(layers, [h, w], [0, 0]) {
+            return self.forward(silu(norm.forward(x.clone())));
         }
-        // Each strip takes its input rows with the kernel's halo, padded with zeros only at the picture's edge.
-        let mut strips = Vec::with_capacity(ho.div_ceil(rows));
+        let stats = norm.stats(x);
+        self.over([h, w], [0, 0], &|a, b| silu(norm.apply(rows(x, a, b), &stats)), layers)
+    }
+
+    /// The convolution of `x` doubled by nearest neighbour. In strips, each strip doubles only the rows it reads.
+    fn after_doubling(&self, x: &Tensor<4>, layers: Layers) -> Tensor<4> {
+        let [_, _, h, w] = x.dims();
+        let doubling = |x: Tensor<4>, rows: usize| interpolate(x, InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([rows, 2 * w]));
+        if !self.in_strips(layers, [2 * h, 2 * w], [0, 0]) {
+            return self.forward(doubling(x.clone(), 2 * h));
+        }
+        self.over(
+            [2 * h, 2 * w],
+            [0, 0],
+            &|a, b| {
+                let (low, high) = (a / 2, b.div_ceil(2));
+                rows(&doubling(rows(x, low, high), 2 * (high - low)), a - 2 * low, b - 2 * low)
+            },
+            layers,
+        )
+    }
+
+    /// The convolution of `x` with a column of zeros added on the right and a row at the bottom (the encoder's
+    /// down-sampling). In strips, they are added to each strip.
+    fn after_edge(&self, x: &Tensor<4>, layers: Layers) -> Tensor<4> {
+        let [_, _, h, w] = x.dims();
+        if !self.in_strips(layers, [h, w], [1, 1]) {
+            return self.forward(x.clone().pad((0, 1, 0, 1), PadMode::Constant(0.0)));
+        }
+        self.over([h, w], [1, 1], &|a, b| rows(x, a, b), layers)
+    }
+
+    /// The convolution of an input of `[height, width]` with `[right, bottom]` columns and rows of zeros added, whose
+    /// rows `a..b` (of its own height) `input` makes. A large output is made in strips of output rows: each asks for
+    /// the input rows it reads, the kernel's halo included, padded with zeros only at the picture's edge. Whole, the
+    /// strips are joined at the end; in strips, each is written into the output as it is made.
+    fn over(&self, [h, w]: [usize; 2], [right, bottom]: [usize; 2], input: &dyn Fn(usize, usize) -> Tensor<4>, layers: Layers) -> Tensor<4> {
+        let [out, _, k, _] = self.weight.dims();
+        let (s, p) = (self.stride, self.pad);
+        let (rows, ho, wo) = self.strips([h, w], [right, bottom]);
+        let edged = |x: Tensor<4>, top: usize, below: usize| if right + top + below > 0 { x.pad((0, right, top, below), PadMode::Constant(0.0)) } else { x };
+        if rows >= ho {
+            return conv2d(edged(input(0, h), 0, bottom), self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [p, p], [1, 1], 1));
+        }
+        let (mut joined, mut output) = (Vec::new(), None);
+        if layers == Layers::InStrips {
+            output = Some(Tensor::<4>::empty([1, out, ho, wo], (&self.weight.device(), self.weight.dtype())));
+        }
         let mut r = 0;
         while r < ho {
             let n = rows.min(ho - r);
             let start = (r * s) as isize - p as isize;
             let end = ((r + n - 1) * s + k) as isize - p as isize;
-            let (top, bottom) = ((-start).max(0) as usize, (end - h as isize).max(0) as usize);
+            let (top, below) = ((-start).max(0) as usize, (end - h as isize).max(0) as usize);
             let (a, b) = (start.max(0) as usize, (end.max(0) as usize).min(h));
-            let mut strip = x.clone().slice([0..1, 0..c, a..b, 0..w]);
-            if top > 0 || bottom > 0 {
-                strip = strip.pad((0, 0, top, bottom), PadMode::Constant(0.0));
+            let strip = conv2d(edged(input(a, b), top, below), self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [0, p], [1, 1], 1));
+            match output.take() {
+                Some(o) => output = Some(o.slice_assign([0..1, 0..out, r..r + n, 0..wo], strip)),
+                None => joined.push(strip),
             }
-            strips.push(conv2d(strip, self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [0, p], [1, 1], 1)));
             r += n;
         }
-        Tensor::cat(strips, 2)
+        output.unwrap_or_else(|| Tensor::cat(joined, 2))
     }
 }
 
@@ -77,12 +171,50 @@ struct Norm {
     dtype: FloatDType,
 }
 
+/// A group norm's statistics: each group's mean and standard deviation, `[N, groups, 1]` in f32.
+type Stats = (Tensor<3>, Tensor<3>);
+
 impl Norm {
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let [n, c, h, w] = x.dims();
         let g = x.cast(FloatDType::F32).reshape([n, GROUPS, (c / GROUPS) * h * w]);
         let (var, mean) = g.clone().var_mean_bias(2);
         let y = (g - mean) / var.add_scalar(NORM_EPS).sqrt();
+        (y.reshape([n, c, h, w]) * self.scale.clone() + self.shift.clone()).cast(self.dtype)
+    }
+
+    /// The statistics of the whole of `x`, a few groups at a time ([`NORM_STATS_BYTES`]).
+    fn stats(&self, x: &Tensor<4>) -> Stats {
+        self.stats_within(x, NORM_STATS_BYTES)
+    }
+
+    /// The statistics of the whole of `x`, reading as many groups at once as fit in `bytes` in f32. Each group's are
+    /// its own, whichever groups it is read with.
+    fn stats_within(&self, x: &Tensor<4>, bytes: usize) -> Stats {
+        let [n, c, h, w] = x.dims();
+        let (width, size) = (c / GROUPS, (c / GROUPS) * h * w);
+        let of = |groups: Tensor<4>, count: usize| {
+            let (var, mean) = groups.cast(FloatDType::F32).reshape([n, count, size]).var_mean_bias(2);
+            (mean, var.add_scalar(NORM_EPS).sqrt())
+        };
+        let at_once = (bytes / (n * size * 4).max(1)).clamp(1, GROUPS);
+        if at_once == GROUPS {
+            return of(x.clone(), GROUPS);
+        }
+        let (mut means, mut deviations) = (Vec::new(), Vec::new());
+        for first in (0..GROUPS).step_by(at_once) {
+            let count = at_once.min(GROUPS - first);
+            let (mean, deviation) = of(x.clone().slice([0..n, first * width..(first + count) * width, 0..h, 0..w]), count);
+            means.push(mean);
+            deviations.push(deviation);
+        }
+        (Tensor::cat(means, 1), Tensor::cat(deviations, 1))
+    }
+
+    /// `x`, all of a tensor or rows of it, normed with the whole tensor's `stats`.
+    fn apply(&self, x: Tensor<4>, (mean, deviation): &Stats) -> Tensor<4> {
+        let [n, c, h, w] = x.dims();
+        let y = (x.cast(FloatDType::F32).reshape([n, GROUPS, (c / GROUPS) * h * w]) - mean.clone()) / deviation.clone();
         (y.reshape([n, c, h, w]) * self.scale.clone() + self.shift.clone()).cast(self.dtype)
     }
 }
@@ -96,9 +228,9 @@ struct Resnet {
 }
 
 impl Resnet {
-    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let h = self.conv1.forward(silu(self.norm1.forward(x.clone())));
-        let h = self.conv2.forward(silu(self.norm2.forward(h)));
+    fn forward(&self, x: Tensor<4>, layers: Layers) -> Tensor<4> {
+        let h = self.conv1.after_norm(&self.norm1, &x, layers);
+        let h = self.conv2.after_norm(&self.norm2, &h, layers);
         match &self.shortcut {
             Some(c) => c.forward(x) + h,
             None => x + h,
@@ -250,6 +382,7 @@ type Stage = (Vec<Resnet>, Option<Conv>);
 /// The VAE on one device.
 pub(crate) struct Vae {
     device: Device,
+    layers: Layers,
     encoder_dtype: FloatDType,
     decoder_dtype: FloatDType,
     encode_in: Conv,
@@ -265,8 +398,8 @@ pub(crate) struct Vae {
 }
 
 impl Vae {
-    /// Reads the VAE from `weights`. `half_decoder`: decode in f16.
-    pub(crate) fn load(weights: &mut Weights, device: &Device, half_decoder: bool) -> Result<Vae, WeightsError> {
+    /// Reads the VAE from `weights`. `half_decoder`: decode in f16. `layers`: how its large layers are made.
+    pub(crate) fn load(weights: &mut Weights, device: &Device, half_decoder: bool, layers: Layers) -> Result<Vae, WeightsError> {
         let encoder_dtype = FloatDType::F32;
         let decoder_dtype = if half_decoder { FloatDType::F16 } else { FloatDType::F32 };
         let downs = count(weights, "encoder.down_blocks", "resnets.0.conv1.weight");
@@ -333,6 +466,7 @@ impl Vae {
         let _ = device.sync();
         Ok(Vae {
             device: device.clone(),
+            layers,
             encoder_dtype,
             decoder_dtype,
             encode_in,
@@ -358,20 +492,20 @@ impl Vae {
         let mut x = self.encode_in.forward(x);
         for (res, ds) in &self.down {
             for r in res {
-                x = r.forward(x);
+                x = r.forward(x, self.layers);
                 self.sync();
             }
             if stop() {
                 return Err(Fault::Cancelled);
             }
             if let Some(c) = ds {
-                x = c.forward(x.pad((0, 1, 0, 1), PadMode::Constant(0.0)));
+                x = c.after_edge(&x, self.layers);
                 self.sync();
             }
         }
         let m = &self.encode_middle;
-        let x = m.second.forward(m.attention.forward(m.first.forward(x), &self.device));
-        let moments = self.encode_out.forward(silu(self.encode_norm.forward(x)));
+        let x = m.second.forward(m.attention.forward(m.first.forward(x, self.layers), &self.device), self.layers);
+        let moments = self.encode_out.after_norm(&self.encode_norm, &x, self.layers);
         let l = side / VAE_FACTOR;
         let mean = moments.slice([0..1, 0..LATENT_CHANNELS, 0..l, 0..l]).cast(FloatDType::F32);
         let v = mean.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the latent back: {e:?}")));
@@ -383,25 +517,136 @@ impl Vae {
     pub(crate) fn decode(&self, latent: Vec<f32>, l: usize, stop: &dyn Fn() -> bool) -> Result<Vec<f32>, Fault> {
         let z = Tensor::<4>::from_data(TensorData::new(latent, [1, LATENT_CHANNELS, l, l]), &self.device).cast(self.decoder_dtype);
         let m = &self.decode_middle;
-        let mut x = m.second.forward(m.attention.forward(m.first.forward(self.decode_in.forward(z)), &self.device));
+        let first = m.first.forward(self.decode_in.forward(z), self.layers);
+        let mut x = m.second.forward(m.attention.forward(first, &self.device), self.layers);
         self.sync();
         for (res, us) in &self.up {
             for r in res {
-                x = r.forward(x);
+                x = r.forward(x, self.layers);
                 self.sync();
             }
             if stop() {
                 return Err(Fault::Cancelled);
             }
             if let Some(c) = us {
-                let [_, _, h, w] = x.dims();
-                x = c.forward(interpolate(x, InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([h * 2, w * 2])));
+                x = c.after_doubling(&x, self.layers);
                 self.sync();
             }
         }
-        let img = self.decode_out.forward(silu(self.decode_norm.forward(x))).cast(FloatDType::F32).clamp(-1.0, 1.0).add_scalar(1.0).mul_scalar(0.5);
+        let img = self.decode_out.after_norm(&self.decode_norm, &x, self.layers).cast(FloatDType::F32).clamp(-1.0, 1.0).add_scalar(1.0).mul_scalar(0.5);
         let v = img.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the picture back: {e:?}")));
         self.device.memory_cleanup();
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tensor of `shape` filled with a fixed pattern in -1..1.
+    fn pattern<const D: usize>(shape: [usize; D], seed: f32, device: &Device) -> Tensor<D> {
+        let n = shape.iter().product::<usize>();
+        let values: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.618 + seed) * 12.9898).sin()).collect();
+        Tensor::<D>::from_data(TensorData::new(values, shape), device)
+    }
+
+    fn conv(input: usize, output: usize, k: usize, stride: usize, seed: f32, device: &Device) -> Conv {
+        let weight = pattern([output, input, k, k], seed, device).mul_scalar(1.0 / (input * k * k) as f64);
+        Conv { weight, bias: pattern([output], seed + 1.0, device).mul_scalar(0.1), stride, pad: if stride == 1 { k / 2 } else { 0 } }
+    }
+
+    fn norm(channels: usize, seed: f32, device: &Device) -> Norm {
+        let column = |s: f32| pattern([channels], s, device).reshape([1, channels, 1, 1]);
+        Norm { scale: column(seed).add_scalar(1.0), shift: column(seed + 1.0).mul_scalar(0.1), dtype: FloatDType::F32 }
+    }
+
+    /// The group norm as one whole-tensor computation, as the VAE made it before its layers went in strips.
+    fn whole_norm(n: &Norm, x: Tensor<4>) -> Tensor<4> {
+        let [b, c, h, w] = x.dims();
+        let g = x.reshape([b, GROUPS, (c / GROUPS) * h * w]);
+        let (var, mean) = g.clone().var_mean_bias(2);
+        ((g - mean) / var.add_scalar(NORM_EPS).sqrt()).reshape([b, c, h, w]) * n.scale.clone() + n.shift.clone()
+    }
+
+    fn whole_conv(c: &Conv, x: Tensor<4>) -> Tensor<4> {
+        conv2d(x, c.weight.clone(), Some(c.bias.clone()), ConvOptions::new([c.stride, c.stride], [c.pad, c.pad], [1, 1], 1))
+    }
+
+    /// The largest difference between `a` and `b`, which must be the same shape.
+    fn largest_difference(a: Tensor<4>, b: Tensor<4>) -> f32 {
+        assert_eq!(a.dims(), b.dims());
+        (a - b).abs().max().into_scalar::<f32>()
+    }
+
+    /// What a layer made in strips may differ by from the whole computation: rounding in f32 where the strips' and
+    /// the whole layer's convolutions add up in another order. A strip off by a row or a column is wrong by far more.
+    const ROUNDING: f32 = 1e-4;
+
+    #[test]
+    fn a_residual_block_made_in_strips_gives_the_whole_layers_result() {
+        if !crate::graphics_card_answers() {
+            return;
+        }
+        let device = Device::default();
+        // 150 rows of 64: output strips of 64, 64 and 22 rows, so every kind of strip edge is crossed.
+        let x = pattern([1, 32, 150, 64], 0.5, &device);
+        let block = Resnet {
+            norm1: norm(32, 2.0, &device),
+            conv1: conv(32, 64, 3, 1, 3.0, &device),
+            norm2: norm(64, 4.0, &device),
+            conv2: conv(64, 64, 3, 1, 5.0, &device),
+            shortcut: Some(conv(32, 64, 1, 1, 6.0, &device)),
+        };
+        let h = whole_conv(&block.conv1, silu(whole_norm(&block.norm1, x.clone())));
+        let h = whole_conv(&block.conv2, silu(whole_norm(&block.norm2, h)));
+        let whole = block.shortcut.as_ref().map_or_else(|| x.clone(), |c| whole_conv(c, x.clone())) + h;
+        let difference = largest_difference(block.forward(x, Layers::InStrips), whole);
+        assert!(difference < ROUNDING, "the strips differ from the whole block by {difference}");
+    }
+
+    #[test]
+    fn a_group_norm_read_a_few_groups_at_a_time_has_the_whole_tensors_statistics() {
+        if !crate::graphics_card_answers() {
+            return;
+        }
+        let device = Device::default();
+        let x = pattern([1, 64, 40, 50], 1.5, &device);
+        let n = norm(64, 9.0, &device);
+        // Five groups at a time, then two: the last read holds fewer groups than the others.
+        let (whole_mean, whole_deviation) = n.stats_within(&x, usize::MAX);
+        let group = 2 * 40 * 50 * 4;
+        let (mean, deviation) = n.stats_within(&x, 5 * group);
+        let differences = [(mean - whole_mean).abs().max(), (deviation - whole_deviation).abs().max()].map(|d| d.into_scalar::<f32>());
+        assert!(differences.iter().all(|d| *d < 1e-6), "the statistics differ by {differences:?}");
+    }
+
+    #[test]
+    fn a_doubling_made_in_strips_gives_the_whole_layers_result() {
+        if !crate::graphics_card_answers() {
+            return;
+        }
+        let device = Device::default();
+        // Doubled to 82 × 132: output strips of 31, 31 and 20 rows, whose input rows start on even and odd rows of the
+        // doubling.
+        let x = pattern([1, 16, 41, 66], 0.25, &device);
+        let c = conv(16, 16, 3, 1, 7.0, &device);
+        let doubled = interpolate(x.clone(), InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([82, 132]));
+        let difference = largest_difference(c.after_doubling(&x, Layers::InStrips), whole_conv(&c, doubled));
+        assert!(difference < ROUNDING, "the strips differ from the whole doubling by {difference}");
+    }
+
+    #[test]
+    fn a_down_sampling_made_in_strips_gives_the_whole_layers_result() {
+        if !crate::graphics_card_answers() {
+            return;
+        }
+        let device = Device::default();
+        // 130 rows of 256, padded on the right and bottom, at stride 2: output strips of 32, 32 and 1 rows, the last
+        // reading the added row of zeros.
+        let x = pattern([1, 8, 130, 256], 0.75, &device);
+        let c = conv(8, 8, 3, 2, 8.0, &device);
+        let difference = largest_difference(c.after_edge(&x, Layers::InStrips), whole_conv(&c, x.pad((0, 1, 0, 1), PadMode::Constant(0.0))));
+        assert!(difference < ROUNDING, "the strips differ from the whole down-sampling by {difference}");
     }
 }

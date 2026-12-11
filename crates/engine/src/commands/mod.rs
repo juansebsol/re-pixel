@@ -220,7 +220,7 @@ pub enum DownloadModel {
     /// The face restorer (GFPGAN v1.4) with its face finder (YuNet).
     Faces,
     /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB, or a
-    /// Windows PC with 16 GB and a graphics card with 8 GB of its own).
+    /// Windows PC with 16 GB and a graphics card with 4 GB of its own).
     FineDetail,
 }
 
@@ -700,7 +700,7 @@ pub struct Needs {
     pub setup_seconds: Option<f32>,
 }
 
-/// A PC whose graphics card's memory cannot be read, so nothing shows it has the fine-detail model's 8 GB.
+/// A PC whose graphics card's memory cannot be read, so nothing shows it has the fine-detail model's 4 GB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnreadCard {

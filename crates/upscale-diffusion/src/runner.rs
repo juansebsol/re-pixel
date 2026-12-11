@@ -4,7 +4,7 @@ use crate::config::{self, Config, DEFAULT_CREATIVITY, MAX_CREATIVITY};
 use crate::resize::bicubic;
 use crate::transformer::Transformer;
 use crate::transformer_burn::{BurnTransformer, HostTransformer, activations};
-use crate::vae::Vae;
+use crate::vae::{Layers, Vae};
 use crate::weights::{Dtype, Weights, WeightsError};
 use crate::{CONFIG_FILE, CREATIVITY_PARAM, ENGINE, Fault, LoadError, MODEL_ID, MODEL_LABEL, SCALING, VAE_FILE};
 use burn::prelude::Device as BurnDevice;
@@ -25,6 +25,9 @@ const MAX_VAE_BYTES: u64 = 1 << 30;
 /// Working memory per output pixel of a tile, beyond the weights: the decoder's widest layers at full size, a few
 /// alive at once (about 4 GB for a 1024-px tile, which with the 8-bit weights gives the 9 GB measured on an M4).
 const WORKING_BYTES_PER_PIXEL: u64 = 4096;
+/// Working memory per output pixel of a tile where the VAE makes its large layers in strips (taking turns), beyond the
+/// weights: about 2.25 GB for a 1024-px tile. Burn on an M4 held 2.0–2.5 GB at the peak, the VAE's weights included.
+const STRIP_WORKING_BYTES_PER_PIXEL: u64 = 2304;
 /// Working memory per output pixel during the transformer's step on Burn, beyond its weights: the activations in f32
 /// and one attention head's scores at a time (about 0.5 GB for a 1024-px tile).
 const STEP_BYTES_PER_PIXEL: u64 = 512;
@@ -130,20 +133,21 @@ fn pci_ids(fingerprint: &str) -> Option<(u32, u32)> {
 /// What loading `transformer` (with its siblings) will hold of the graphics card while it works on a tile.
 ///
 /// Staying on the card ([`Turns::Off`]): the 8-bit transformer, the VAE in two precisions and a tile's working memory,
-/// all at once. Taking turns ([`Turns::On`]): the VAE, and then either the VAE's working memory or the transformer with
-/// its step's working memory, never both. Between tiles such a card holds only the VAE, while the transformer waits in
-/// the processor's memory.
+/// all at once. Taking turns ([`Turns::On`]): the VAE, and then either the VAE's working memory, its large layers made
+/// in strips, or one of the transformer's blocks with its step's working memory, never both. Between tiles such a card
+/// holds only the VAE, while the transformer waits in the processor's memory.
 fn memory_for(transformer: &Path, turns: Turns) -> Option<u64> {
     let t = std::fs::metadata(transformer).ok()?.len();
     let v = std::fs::metadata(transformer.with_file_name(VAE_FILE)).ok()?.len();
-    let tile = Config::read(&transformer.with_file_name(CONFIG_FILE)).ok()?.tile() as u64;
+    let config = Config::read(&transformer.with_file_name(CONFIG_FILE)).ok()?;
+    let (tile, blocks) = (config.tile() as u64, config.num_visual_blocks.max(1) as u64);
     // Q8_0 keeps 34 bytes per 32 values, against 64 in BF16 (RePixel's file is 8-bit already); the VAE's BF16 file
     // becomes an f32 encoder and an f16 decoder.
     let held = if Weights::open(transformer).ok()?.holds(Dtype::U8) { t } else { t / 64 * 34 };
     let (vae, working) = (v * 3, tile * tile * WORKING_BYTES_PER_PIXEL);
     Some(match turns {
         Turns::Off => held + vae + working,
-        Turns::On => vae + working.max(held + tile * tile * STEP_BYTES_PER_PIXEL),
+        Turns::On => vae + (tile * tile * STRIP_WORKING_BYTES_PER_PIXEL).max(held / blocks + tile * tile * STEP_BYTES_PER_PIXEL),
     })
 }
 
@@ -173,14 +177,17 @@ impl TransformerEngine {
 /// Whether the transformer on Burn takes turns with the VAE on the graphics card.
 ///
 /// Loaded, the 8-bit transformer holds about 4.9 GB of a card, and the VAE needs about 3 GB more to encode or decode
-/// a 1024-px tile, so a card with 8 GB of its own holds either but not both (measured on an RTX 3070).
+/// a 1024-px tile, so a card with 8 GB of its own holds either but not both (measured on an RTX 3070). Taking turns,
+/// the transformer goes to the card a block at a time and the VAE makes its large layers in strips, so a tile holds
+/// about 2.5 GB of Burn's memory at the peak (measured through Burn on an M4): a card with 4 GB of its own is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turns {
     /// The transformer stays on the card with the VAE. Where the card shares the system's memory (a Mac), waiting in
     /// the processor's memory would save nothing.
     Off,
-    /// The transformer's weights wait in the processor's memory and go to the card for its step only, so the VAE has
-    /// the card to itself while it encodes and decodes. Each tile copies the weights to the card once more (4.2 GB).
+    /// The transformer's weights wait in the processor's memory and go to the card a block at a time during its step,
+    /// so the VAE has the card to itself while it encodes and decodes, and the step holds one block's weights (about
+    /// 85 MB) rather than all fifty. Each tile copies the weights to the card once more (4.2 GB), as it would all at once.
     On,
 }
 
@@ -206,10 +213,8 @@ impl Network {
             Network::Burn(t) => t.velocity(latent, row, stop, progress),
             Network::Waiting(host) => {
                 let device = BurnDevice::default();
-                let network = host.upload(&device);
-                let velocity = network.velocity(latent, row, stop, progress);
-                // Off the card again, and its pages given back, before the VAE decodes.
-                drop(network);
+                let velocity = host.velocity_block_by_block(&device, latent, row, stop, progress);
+                // The last block off the card, and its pages given back, before the VAE decodes.
                 let _ = device.sync();
                 device.memory_cleanup();
                 velocity
@@ -345,7 +350,12 @@ impl LoadedDiffusion {
                 )),
             };
             let half = burn.supports_dtype(FloatDType::F16);
-            let vae = guarded(|| Vae::load(&mut vae_weights, &burn, half)).ok_or_else(|| card_failed("loading the model"))?.map_err(|e| not_this_model(&e))?;
+            // Taking turns, the card has memory of its own, which may be as little as 4 GB, so the VAE makes its large
+            // layers in strips; a card that shares the computer's memory makes them whole, which is faster.
+            let layers = if matches!(network, Network::Waiting(_)) { Layers::InStrips } else { Layers::Whole };
+            let vae = guarded(|| Vae::load(&mut vae_weights, &burn, half, layers))
+                .ok_or_else(|| card_failed("loading the model"))?
+                .map_err(|e| not_this_model(&e))?;
             Ok((network, vae, bf16))
         })?;
         let turns = if matches!(network, Network::Waiting(_)) { Turns::On } else { Turns::Off };

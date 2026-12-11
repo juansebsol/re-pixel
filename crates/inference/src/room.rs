@@ -12,15 +12,17 @@ use crate::card::{self, Card};
 /// swaps and becomes many times slower (the repository owner's decision, docs/design/kandinsky-imagesr.md). A PC
 /// needs as much: the transformer waits in it, about 4.4 GB, while the graphics card works on the VAE.
 pub const FINE_DETAIL_MIN_MEMORY: u64 = 16 << 30;
-/// The least memory of its own a PC's graphics card needs for the fine-detail model: with the model taking turns on
-/// it, an RTX 3070 (8 GB) peaks at about 7 GB on the first tile and holds 5.2 GB after it (the repository owner's
-/// decision, docs/design/windows-linux.md).
-pub const FINE_DETAIL_MIN_CARD_MEMORY: u64 = 8 << 30;
+/// The least memory of its own a PC's graphics card needs for the fine-detail model. The model takes turns with the
+/// VAE on the card and goes to it a block at a time, and the VAE makes its large layers in strips, so a 1024-px tile
+/// holds about 2.5 GB of Burn's memory at the peak (measured through Burn on an Apple M4,
+/// docs/progress/2026-12-11-fine-detail-4gb-card.md), which leaves Windows and the graphics runtime their share of
+/// 4 GB. It was 8 GB until then, when the whole transformer went to the card for its step.
+pub const FINE_DETAIL_MIN_CARD_MEMORY: u64 = 4 << 30;
 /// What Windows must show of a PC's memory for it to count as [`FINE_DETAIL_MIN_MEMORY`]: a 16 GB PC shows a little
 /// less, since some is kept for the hardware, and no PC has 15 GB.
 const PC_MEMORY_SEEN: u64 = 15 << 30;
-/// What a card's driver must record for it to count as [`FINE_DETAIL_MIN_CARD_MEMORY`]: 8 GB cards record 8 GB; half
-/// a gigabyte under is left for a driver that leaves out what it keeps for itself, and the next smaller cards have 6 GB.
+/// What a card's driver must record for it to count as [`FINE_DETAIL_MIN_CARD_MEMORY`]: 4 GB cards record 4 GB; half
+/// a gigabyte under is left for a driver that leaves out what it keeps for itself, and the next smaller cards have 3 GB.
 const CARD_MEMORY_SEEN: u64 = FINE_DETAIL_MIN_CARD_MEMORY - (512 << 20);
 /// Why Fine detail is refused on a system it has not been tested on.
 const NOT_TESTED: &str = "Fine detail runs on a Mac and on Windows PCs for now. On Linux it comes once it has been tested there.";
@@ -257,17 +259,18 @@ mod tests {
         let seen_16 = Some((16 << 30) - (300 << 20));
         assert!(fine_detail_fits(&pc(seen_16, card(8)), Some(u64::MAX), 0).is_ok(), "a 16 GB PC as Windows shows it, an 8 GB card");
         assert!(fine_detail_offered(&pc(None, card(12))).is_ok(), "the PC's memory unread refuses nothing");
-        let small_card = fine_detail_offered(&pc(seen_16, card(6))).err().unwrap_or_default();
+        assert!(fine_detail_offered(&pc(seen_16, card(4))).is_ok(), "a 4 GB card");
+        let small_card = fine_detail_offered(&pc(seen_16, card(3))).err().unwrap_or_default();
         assert!(small_card.contains("Some GPU") && !small_card.contains("this PC"), "{small_card}");
         let small_pc = fine_detail_offered(&pc(Some(8 << 30), card(8))).err().unwrap_or_default();
         assert!(small_pc.contains("this PC") && !small_pc.contains("Some GPU"), "{small_pc}");
-        let both = fine_detail_offered(&pc(Some(8 << 30), card(4))).err().unwrap_or_default();
+        let both = fine_detail_offered(&pc(Some(8 << 30), card(2))).err().unwrap_or_default();
         assert!(both.contains("this PC") && both.contains("Some GPU"), "{both}");
         assert!(fine_detail_offered(&pc(seen_16, None)).is_err(), "no card");
         let room = fine_detail_room(&pc(seen_16, card(8)), Some(1), 12_000_000_000);
         assert!(room.refusal.is_some() && room.card_memory.is_some() && room.card_here.is_some(), "the disk is still checked, and the card shown");
         assert!(room.unread_card.is_none(), "a card whose memory is read is never offered at the person's own risk");
-        assert!(fine_detail_room(&pc(seen_16, card(6)), Some(u64::MAX), 0).unread_card.is_none(), "too small, read: refused outright");
+        assert!(fine_detail_room(&pc(seen_16, card(3)), Some(u64::MAX), 0).unread_card.is_none(), "too small, read: refused outright");
     }
 
     #[test]

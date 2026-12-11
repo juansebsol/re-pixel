@@ -12,8 +12,8 @@ detail ran through Burn on Vulkan. General and Art ran on the processor through 
 In the window, Photo, General with Faces and Fine detail have run
 ([2026-12-09](progress/2026-12-09-windows-card-memory-and-window.md),
 [2026-12-09](progress/2026-12-09-windows-every-model.md), [2026-12-09](progress/2026-12-09-fine-detail-on-pcs.md)).
-Fine detail is offered on Windows PCs with a graphics card with at least 8 GB of its own memory and at least 16 GB of
-memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb)). Nothing has run on Linux, where Fine detail is refused
+Fine detail is offered on Windows PCs with a graphics card with at least 4 GB of its own memory and at least 16 GB of
+memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-detail-on-a-4-gb-card-2026-12-11)). Nothing has run on Linux, where Fine detail is refused
 before anything is downloaded.
 
 RePixel keeps two questions apart: what draws the window (the framework's wgpu renderer) and what runs a model
@@ -92,8 +92,8 @@ most of its time choosing kernels (autotune, about 17 s here), as the General mo
 
 ## Fine detail on a PC (2026-12-09, RTX 3070 8 GB)
 
-Where a card's memory cannot be read, Fine detail is refused unless the person confirms the card has 8 GB and
-accepts the risk; a card read as smaller is refused outright
+Where a card's memory cannot be read, Fine detail is refused unless the person confirms the card has enough (8 GB
+then, 4 GB since 2026-12-11) and accepts the risk; a card read as smaller is refused outright
 ([progress](progress/2026-12-09-fine-detail-unread-card.md)). No such card has been tried.
 
 Windows 10, NVIDIA RTX 3070 with 8 GB of its own memory (driver 566.03), 64 GB of memory; release build. The
@@ -124,6 +124,14 @@ bf16), and takes turns with the VAE on the card: it waits in the PC's memory whi
   10–12 GB while it runs; what it uses of the PC's memory is the working set above.
 - Tested on this one card only. AMD and Intel cards with 8 GB should run it through the same Vulkan route; none has
   been tried.
+
+## Fine detail on a 4 GB card (2026-12-11)
+
+Since 2026-12-11 Fine detail is offered on Windows PCs whose card has 4 GB of its own
+([progress](progress/2026-12-11-fine-detail-4gb-card.md)). Where the model takes turns with the VAE (on a PC), the
+transformer goes to the card a block at a time and the VAE makes its large layers in strips. Measured through Burn on an
+Apple M4 with the model taking turns as on a PC, a 1024-px tile held at most 2.5 GB of Burn's memory, against 5.0 GB
+before; a warm tile took about as long. Not yet measured on a Windows PC, and no card with 4 GB has been tried.
 
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)
 

@@ -18,8 +18,9 @@
 //!
 //! The 2 × 2 patches are cut and put back on the processor, which is exact and cheap (a 128 × 128 latent).
 //!
-//! The weights can also wait in the processor's memory ([`HostTransformer`]) and go to the card for one step at a
-//! time, so that on a graphics card with memory of its own the VAE has the card to itself while it works (runner.rs).
+//! The weights can also wait in the processor's memory ([`HostTransformer`]) and go to the card one block at a time
+//! during a step, so that on a graphics card with memory of its own the VAE has the card to itself while it works, and
+//! the step itself holds one block's weights rather than all of them (runner.rs).
 
 use crate::config::{Config, LATENT_CHANNELS};
 use crate::quantize::{Q8_BLOCK_BYTES, q8_0};
@@ -31,6 +32,7 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::quantization::{QuantScheme, QuantValue, ScaleDtype};
 use burn::tensor::{FloatDType, TensorData, f16};
+use std::borrow::Borrow;
 
 /// The epsilon of the modulated layer norms.
 const LAYER_NORM_EPS: f64 = 1e-5;
@@ -183,9 +185,9 @@ impl HostBlock {
     }
 }
 
-/// The network's weights in the processor's memory, ready to go to a card ([`HostTransformer::upload`]): 4.2 GB
-/// when the blocks are 8-bit. A graphics card with memory of its own can then hold the transformer only for its
-/// step, and the VAE's working memory the rest of the time, where it could not hold both.
+/// The network's weights in the processor's memory, ready to go to a card a block at a time
+/// ([`HostTransformer::velocity_block_by_block`]): 4.2 GB when the blocks are 8-bit. A graphics card with memory of its
+/// own then holds one block at a time during the step, and the VAE's working memory the rest of the time.
 pub(crate) struct HostTransformer {
     embed: HostLinear,
     blocks: Vec<HostBlock>,
@@ -274,19 +276,21 @@ impl HostTransformer {
         })
     }
 
-    /// The network on `device`, from the weights in the processor's memory, which stay there.
-    pub(crate) fn upload(&self, device: &Device) -> BurnTransformer {
+    /// The velocity, as [`BurnTransformer::velocity`] gives it, with the blocks sent to `device` one at a time from
+    /// the processor's memory, where the weights stay: each block's weights reach the card just before it runs and
+    /// leave it once it has, so the card holds one block (about 85 MB in 8 bits) instead of all fifty (4.2 GB). The
+    /// same weights reach the card once per step either way, and each block computes as it does on the card.
+    pub(crate) fn velocity_block_by_block(
+        &self,
+        device: &Device,
+        latent: &[f32],
+        row: usize,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(usize, usize),
+    ) -> Result<Vec<f32>, Fault> {
         let activations = activations(device);
-        let blocks = self
-            .blocks
-            .iter()
-            .map(|b| {
-                let block = b.upload(device, activations);
-                let _ = device.sync();
-                block
-            })
-            .collect();
-        self.assemble(blocks, device, activations)
+        let network = self.assemble(Vec::new(), device, activations);
+        network.velocity_through(latent, row, stop, progress, self.blocks.iter().map(|b| b.upload(device, activations)))
     }
 
     /// The network on `device` with `blocks` already there.
@@ -471,6 +475,20 @@ impl BurnTransformer {
     /// The velocity for a scaled latent `[16 × L × L]` (channel-major) at table row `row`, as `[16 × L × L]`.
     /// `stop` is asked between blocks; `progress` hears each finished block.
     pub(crate) fn velocity(&self, latent: &[f32], row: usize, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Result<Vec<f32>, Fault> {
+        self.velocity_through(latent, row, stop, progress, self.blocks.iter())
+    }
+
+    /// [`BurnTransformer::velocity`] through `blocks`, taken one at a time: this network's own, or blocks that reach
+    /// the card only as their turn comes ([`HostTransformer::velocity_block_by_block`]). Each is dropped once it has
+    /// run and the card has finished with it.
+    fn velocity_through<B: Borrow<Block>>(
+        &self,
+        latent: &[f32],
+        row: usize,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(usize, usize),
+        blocks: impl ExactSizeIterator<Item = B>,
+    ) -> Result<Vec<f32>, Fault> {
         let (l, g, c) = (self.latent, self.latent / 2, LATENT_CHANNELS);
         if latent.len() != c * l * l || row >= self.timesteps {
             return Err(Fault::Failed("the latent or the step does not fit the model".to_owned()));
@@ -485,13 +503,14 @@ impl BurnTransformer {
         let x = Tensor::<2>::from_data(TensorData::new(patches, [g * g, 4 * c]), &self.device).cast(self.activations);
         let mut x = self.embed.forward(x);
         let sync = |what: &str| self.device.sync().map_err(|e| Fault::Failed(format!("{what}: {e:?}")));
-        for (i, b) in self.blocks.iter().enumerate() {
+        let count = blocks.len();
+        for (i, b) in blocks.enumerate() {
             if stop() {
                 return Err(Fault::Cancelled);
             }
-            x = self.block(b, x, row);
+            x = self.block(b.borrow(), x, row);
             sync("a block")?;
-            progress(i + 1, self.blocks.len());
+            progress(i + 1, count);
         }
         let w = self.width;
         let te = self.time_embed.clone().slice([row..row + 1, 0..self.time_width]);
