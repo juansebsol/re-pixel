@@ -131,7 +131,31 @@ Since 2026-12-11 Fine detail is offered on Windows PCs whose card has 4 GB of it
 ([progress](progress/2026-12-11-fine-detail-4gb-card.md)). Where the model takes turns with the VAE (on a PC), the
 transformer goes to the card a block at a time and the VAE makes its large layers in strips. Measured through Burn on an
 Apple M4 with the model taking turns as on a PC, a 1024-px tile held at most 2.5 GB of Burn's memory, against 5.0 GB
-before; a warm tile took about as long. Not yet measured on a Windows PC, and no card with 4 GB has been tried.
+before; a warm tile took about as long.
+
+On the RTX 3070 of the section above, the CLI ran at 4× on a 512-px crop of the sample, in 9 tiles. GB here are
+2³⁰ bytes. For a 4 GB card, another program held all but 3.3 GB of the card
+([progress](progress/2026-12-11-fine-detail-4gb-card-on-the-rtx-3070.md)):
+
+| | Before (`main`) | Now | Now, a 4 GB card simulated |
+|---|---|---|---|
+| First tile | 122 s | 82 s | 82 s |
+| Each further tile | 45–46 s | 45 s | 46–47 s |
+| The process's card memory, first tile, peak | 6.95 GB dedicated, 0.23 GB shared | 4.61 GB dedicated, 0.05 GB shared | 3.46 GB dedicated, 1.24 GB shared |
+| The same, every further tile | at most 5.16 GB dedicated | at most 2.61 GB dedicated | at most 2.61 GB dedicated, 0.06 GB shared |
+| The whole card (`nvidia-smi`), peak | 7.64 of 8 GB | 5.42 of 8 GB | 7.64 of 8 GB |
+
+- **The first tile of each session needs more than a 4 GB card has, for a few moments.**
+  - Burn times its kernels in the first tile. For moments of under a second, about 4 s in all, the process held up
+    to 4.61 GB.
+  - With the card held, Windows moved what did not fit to the PC's memory (shared) instead of failing. The run
+    finished, and the first tile was no slower.
+  - Burn's timings are not kept between sessions (its `persistence` feature is off), so every session's first tile
+    does this again.
+- **After the first tile, the process stays under 2.7 GB of the card.**
+- **The strips cost no time here.** Tiles took as long as before.
+- **Tried on this one card only.** No real card with 4 GB has been tried. The simulated card still ran at the
+  RTX 3070's speed, and cards with 4 GB are older and slower.
 
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)
 

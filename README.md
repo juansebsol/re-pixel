@@ -51,8 +51,9 @@ Early development. What works today:
     an Apple M4.
   - **On a Windows PC:** a graphics card with at least 4 GB of its own memory, and at least 16 GB of memory in the PC.
     Measured on an NVIDIA RTX 3070 (8 GB): about 45 seconds per 1024-pixel square of the result, and about
-    2 minutes for the first after RePixel starts. Smaller, older cards take longer per square; no 4 GB card has been
-    tried yet. Close games and other heavy apps first. If RePixel cannot read how much memory the card has, it says
+    80 seconds for the first after RePixel starts. With the card held down to what a 4 GB card has free, it ran as
+    fast. Smaller, older cards take longer per square; no real 4 GB card has been tried yet. Close games and other
+    heavy apps first. If RePixel cannot read how much memory the card has, it says
     so and how much is needed. You can then confirm the card has that much and install Fine detail at your own risk (a box in the
     download window, or `--accept-unread-card`). A card that is read and has less is refused.
   - **On Linux:** not offered yet; it has not been tested there.
