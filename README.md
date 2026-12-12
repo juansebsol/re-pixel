@@ -80,7 +80,7 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 |---|---|---|
 | **macOS** | Apple silicon | 16 GB of memory |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 8 GB of its own memory (VRAM), and 16 GB of memory |
-| **Linux** | Not measured yet | Not available yet |
+| **Linux** | Not measured yet | As on Windows; run on one RTX 3090 |
 
 RePixel checks the requirements before downloading Fine detail and tells you what is missing.
 

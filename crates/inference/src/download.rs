@@ -198,13 +198,13 @@ impl Inference {
     /// Accepts, at the person's own risk, installing and running the fine-detail model on this PC's graphics card
     /// although how much memory it has of its own could not be read ([`crate::UnreadCard`]). It is recorded beside the
     /// model's files for this card by name, so another card is asked about again. Refused where there is nothing to
-    /// accept: on a Mac or Linux, where no card answered, and where the card's memory was read (too little is refused
+    /// accept: on a Mac, where no card answered, and where the card's memory was read (too little is refused
     /// outright).
     pub fn accept_unread_card(&self) -> Result<(), InferenceError> {
         let computer = crate::room::Computer::this_one(Some(&self.models));
         let Some(name) = computer.unread_card() else {
             let why = match &computer.card {
-                _ if computer.system != crate::room::System::Windows => "it is asked only on a Windows PC".to_owned(),
+                _ if computer.system != crate::room::System::Pc => "it is asked only on a Windows or Linux PC".to_owned(),
                 Some(crate::Card { name, .. }) => format!("how much memory {name} has of its own was read"),
                 None => "no graphics card answered".to_owned(),
             };
