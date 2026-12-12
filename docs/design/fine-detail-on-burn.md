@@ -95,9 +95,14 @@ per tile measured on this Mac on 2026-12-06.
   On an RTX 3070 (8 GB), with the transformer taking turns with the VAE on the card, a tile takes about 45 s and
   the card holds at most 5.2 GB after the first tile. Without BF16 there, the tiles are 40.7–43.8 dB from the
   publisher's results, against 46–50 dB on the Mac ([2026-12-09-fine-detail-8gb-card-stage-2.md](../progress/2026-12-09-fine-detail-8gb-card-stage-2.md)).
-- **Possible later gains, not tried:**
-  - attention and the 8-bit products in f16 rather than BF16 and f32: a few seconds a tile, measured in isolation,
-    but further from the publisher's rounding;
+- **Possible later gains:**
+  - attention and the 8-bit products in f16 rather than BF16 and f32: done on Linux since 2026-12-12, with the VAE's
+    convolutions as matrix products. On an RTX 3090 a tile takes 7.5 s instead of 56 s, and comes out closer to the
+    publisher's results (48.0 dB against 43.8 dB at 4×) ([hardware-support.md](../hardware-support.md#the-linux-speed-up-2026-12-12),
+    [progress](../progress/2026-12-12-fine-detail-faster-on-linux.md)). Not tried on Windows, whose WGSL route would
+    probably gain the same.
+  - Burn's SPIR-V route (`vulkan`) on Linux: tensor cores for f16 products, a tile in 5.2 s, but the Photo model
+    30–50% slower; not taken while every model shares the route.
   - keeping the kernel measurements between sessions: Burn's `persistence` feature, off for the reason given in
     [hardware-support.md](../hardware-support.md).
 

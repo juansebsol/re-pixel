@@ -79,8 +79,9 @@ enum Cmd {
         /// noisy or compressed; needs a graphics card), web-photo (downscaled, recompressed web photos; needs a
         /// graphics card), art (drawings, anime, cartoons), text (screenshots and scans, 2× per pass; needs a
         /// graphics card) or fine-detail (a generative model that draws new detail at 1×, 2× or 4×; the slowest by
-        /// far, about 40 s a 1024-px tile on an M4 and 45 s on an RTX 3070; a Mac with 16 GB of memory, or a Windows
-        /// PC with 16 GB and a graphics card with 8 GB of its own: `models download fine-detail`).
+        /// far, about 40 s a 1024-px tile on an M4, 45 s on an RTX 3070 (Windows) and 8 s on an RTX 3090 (Linux); a
+        /// Mac with 16 GB of memory, or a Windows or Linux PC with 16 GB and a graphics card with 8 GB of its own:
+        /// `models download fine-detail`).
         #[arg(long, value_enum, default_value_t = ModelArg::General)]
         model: ModelArg,
         /// How much new detail fine-detail draws: 0 (closest to the picture; for text and faces) to 8. Other models
@@ -158,7 +159,7 @@ enum ModelsCmd {
         /// Accept the model's terms (shown by `repixel-cli models terms`).
         #[arg(long)]
         accept_terms: bool,
-        /// Fine detail on a Windows PC whose graphics card's memory cannot be read: you say the card has at least
+        /// Fine detail on a Windows or Linux PC whose graphics card's memory cannot be read: you say the card has at least
         /// 8 GB of its own, and install and run Fine detail on it at your own risk. Remembered for that card.
         #[arg(long)]
         accept_unread_card: bool,
@@ -189,7 +190,7 @@ enum DownloadArg {
     /// The face restorer (GFPGAN v1.4) and its face finder (YuNet).
     Faces,
     /// The fine-detail model (Kandinsky ImageSR 2.0 by Kandinsky Lab, MIT; its VAE Apache-2.0): about 8.1 GB fetched,
-    /// converted to 4.2 GB kept; a Mac with Apple silicon and 16 GB of memory, or a Windows PC with 16 GB of memory and
+    /// converted to 4.2 GB kept; a Mac with Apple silicon and 16 GB of memory, or a Windows or Linux PC with 16 GB of memory and
     /// a graphics card with 8 GB of its own.
     FineDetail,
 }
@@ -623,10 +624,14 @@ fn text(outcome: &repixel_engine::Outcome) -> String {
             let plural = |n: u32, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
             let mut line = format!("{}: {} at {scale}x in {}", model.label().to_lowercase(), plural(*tiles, "tile"), plural(*passes, "pass"));
             if let (Some(total), Some(tile)) = (seconds, seconds_per_tile) {
-                let how = match (*measured, cfg!(target_os = "macos")) {
-                    (true, _) => "measured on this computer",
-                    (false, true) => "typical on an Apple M4; measured after the first run",
-                    (false, false) => "typical on an RTX 3070; measured after the first run",
+                let how = if *measured {
+                    "measured on this computer"
+                } else if cfg!(target_os = "macos") {
+                    "typical on an Apple M4; measured after the first run"
+                } else if cfg!(target_os = "linux") {
+                    "typical on an RTX 3090; measured after the first run"
+                } else {
+                    "typical on an RTX 3070; measured after the first run"
                 };
                 line.push_str(&format!("; about {} ({} a tile, {how}", duration(*total), duration(*tile)));
                 if *setup_seconds > 0.0 {
@@ -727,7 +732,13 @@ fn describe_needs(needs: &repixel_engine::Needs) -> Vec<String> {
         }
     };
     if let Some(tile) = needs.seconds_per_tile {
-        let on = if cfg!(target_os = "macos") { "an Apple M4" } else { "an RTX 3070" };
+        let on = if cfg!(target_os = "macos") {
+            "an Apple M4"
+        } else if cfg!(target_os = "linux") {
+            "an RTX 3090"
+        } else {
+            "an RTX 3070"
+        };
         let mut line = format!("typically about {} a tile on {on}", duration(tile));
         if let Some(setup) = needs.setup_seconds {
             line.push_str(&format!(", and about {} to prepare the model on its first run after each start", duration(setup)));

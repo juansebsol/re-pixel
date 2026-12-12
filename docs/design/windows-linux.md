@@ -32,7 +32,8 @@ The goal: Windows and Linux builds that work the same way as the Mac one.
 - **Linux:** `.deb`, `.rpm` and `.tar.gz` packages.
 - **Models:** General, Web photo and Faces run on the graphics card where one answers, otherwise on the processor.
   Fine detail runs on Burn there ([fine-detail-on-burn.md](fine-detail-on-burn.md)). It is offered on Windows PCs
-  that meet its requirements, said before anyone downloads it; on Linux once it has been tested there.
+  and Linux PCs that meet its requirements, said before anyone downloads it (Linux since 2026-12-12, run on one
+  RTX 3090: [progress](../progress/2026-12-12-fine-detail-on-linux.md)).
 
 ## What already works
 
@@ -58,7 +59,7 @@ VectorCraft use the same window, drawing, menus and file dialogs. Most of the ap
 | Where | What | Off a Mac today |
 |---|---|---|
 | [room.rs](../../crates/inference/src/room.rs) | reads the computer's memory with `sysctl` | unknown, so nothing is refused |
-| [inference lib.rs](../../crates/inference/src/lib.rs) `install_fine_detail_from` | Fine detail needs Metal | Windows: a card with 8 GB of its own and 16 GB of memory ([room.rs](../../crates/inference/src/room.rs), [card.rs](../../crates/inference/src/card.rs)); Linux: refused before the download |
+| [inference lib.rs](../../crates/inference/src/lib.rs) `install_fine_detail_from` | Fine detail needs Metal | Windows: a card with 8 GB of its own and 16 GB of memory ([room.rs](../../crates/inference/src/room.rs), [card.rs](../../crates/inference/src/card.rs)); Linux (2026-12-12): the same, the card's memory read from sysfs or `nvidia-smi` |
 | `prefers_gpu`, `devices_for` | the graphics card is preferred, and called "Metal GPU" | the processor is preferred; the card is called "graphics card", Fine detail's too |
 | the runners' `gpu_vendors` | Apple only | none listed |
 | [packaging/macos/package.sh](../../packaging/macos/package.sh) | the only installer | no Windows or Linux package |
@@ -123,7 +124,7 @@ the documents say so.
 |---|---|---|
 | General | Burn on Metal (measured) | Burn on Vulkan or DirectX 12 once measured; processor otherwise |
 | Web photo, Faces | Burn on Metal (measured) | Burn on Vulkan or DirectX 12 once measured; no processor route, so they need a card |
-| Fine detail | Candle on Metal, 16 GB | Windows: Burn on Vulkan, the same 8-bit file, the transformer taking turns with the VAE on the card; a card with at least 8 GB of its own and 16 GB of memory, said in the download window and by `repixel-cli models download` before anything downloads; measured on an RTX 3070 only. Linux: refused until tested |
+| Fine detail | Candle on Metal, 16 GB | Windows: Burn on Vulkan, the same 8-bit file, the transformer taking turns with the VAE on the card; a card with at least 8 GB of its own and 16 GB of memory, said in the download window and by `repixel-cli models download` before anything downloads; measured on an RTX 3070 only. Linux: offered on the same terms since 2026-12-12, run on one RTX 3090 (8.1 GB of the card at the first tile) |
 
 On the Mac, Burn's speed comes from its `metal` feature, native shaders instead of WGSL: 17 → 2 µs per pixel.
 The pinned Burn has a `vulkan` feature that does the same for Vulkan. Step 6 measures both on NVIDIA, AMD and Intel

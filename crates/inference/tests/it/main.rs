@@ -234,8 +234,8 @@ fn files_that_are_not_the_fine_detail_model_are_not_installed() {
     assert!(!dir.path().join("models").join(repixel_inference::WEIGHTS_FOLDER).join(QUANTIZED_FILE).exists(), "nothing was converted");
 }
 
-/// Where this computer does not meet Fine detail's requirements (Linux; a PC whose card or memory is too small), the
-/// model does not run either, for the reason its download gives.
+/// Where this computer does not meet Fine detail's requirements (a PC whose card or memory is too small, a system it is
+/// not offered on), the model does not run either, for the reason its download gives.
 #[test]
 fn where_fine_detail_is_refused_it_does_not_run_for_the_reason_its_download_gives() {
     let room = repixel_inference::download_room(repixel_inference::Downloadable::Upscaler(UpscaleModel::FineDetail)).unwrap();
@@ -274,7 +274,7 @@ fn a_graphics_card_is_accepted_at_the_persons_risk_only_where_its_memory_cannot_
         assert!(after.unread_card == Some(UnreadCard::Accepted) && after.refusal.is_none(), "{after:?}");
         assert!(inference.status(UpscaleModel::FineDetail) != UpscaleStatus::Unavailable { reason: before.refusal.unwrap_or_default() });
     } else {
-        // A Mac, Linux, no card, or a card whose memory was read (a small one is refused outright): nothing changes.
+        // A Mac, no card, or a card whose memory was read (a small one is refused outright): nothing changes.
         // The free disk is read live, and other tests write files meanwhile, so it alone is left out.
         assert!(accepted.is_err(), "nothing to accept here, yet it was accepted");
         let without_free_disk = |room: repixel_inference::Room| repixel_inference::Room { disk_free: None, ..room };

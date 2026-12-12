@@ -80,7 +80,7 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 |---|---|---|
 | **macOS** | Apple silicon | 16 GB of memory |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 8 GB of its own memory (VRAM), and 16 GB of memory |
-| **Linux** | Not measured yet | Not available yet |
+| **Linux** | Not measured yet | As on Windows; run on one RTX 3090 |
 
 RePixel checks the requirements before downloading Fine detail and tells you what is missing.
 
@@ -91,7 +91,7 @@ RePixel checks the requirements before downloading Fine detail and tells you wha
 | Apple M4 | General | 1920 × 1280 → 7680 × 5120 in about 10 s |
 | Apple M4 | Fine detail | About 40 s per 1024-px tile |
 | Windows 10, NVIDIA RTX 3070 (8 GB) | Fine detail | About 45 s per 1024-px tile; about 2 minutes for the first |
-| Linux, KDE on Wayland | The app | Runs; models not measured yet |
+| Linux, KDE on Wayland, NVIDIA RTX 3090 (24 GB) | Fine detail | About 8 s per 1024-px tile; about 37 s for the first |
 
 Full measurements and notes: [docs/hardware-support.md](docs/hardware-support.md).
 
