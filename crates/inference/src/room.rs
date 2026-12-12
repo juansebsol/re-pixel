@@ -16,6 +16,10 @@ pub const FINE_DETAIL_MIN_MEMORY: u64 = 16 << 30;
 /// it, an RTX 3070 (8 GB) peaks at about 7 GB on the first tile and holds 5.2 GB after it (the repository owner's
 /// decision, docs/design/windows-linux.md).
 pub const FINE_DETAIL_MIN_CARD_MEMORY: u64 = 8 << 30;
+/// What a Linux PC's graphics card must have free, counting what RePixel already holds of it, when a fine-detail run
+/// starts: the most the first tile of a run held of an RTX 3090 (8316 MiB, on Linux, the repository owner's decision on
+/// 2026-12-12); with 7.7 GB free a run ran out of the card's memory (docs/hardware-support.md).
+pub const FINE_DETAIL_RUN_CARD_MEMORY: u64 = 8316 << 20;
 /// What Windows must show of a PC's memory for it to count as [`FINE_DETAIL_MIN_MEMORY`]: a 16 GB PC shows a little
 /// less, since some is kept for the hardware, and no PC has 15 GB.
 const PC_MEMORY_SEEN: u64 = 15 << 30;
@@ -158,6 +162,28 @@ pub(crate) fn fine_detail_offered(computer: &Computer) -> Result<(), String> {
     }
 }
 
+/// Whether a fine-detail run may start on `card` with `available` bytes of it free now (counting what RePixel already
+/// holds there): at least [`FINE_DETAIL_RUN_CARD_MEMORY`]. An unread figure refuses nothing; the run's own checks
+/// stand. A sentence a person can act on when it may not.
+pub(crate) fn fine_detail_run_fits(card: &str, available: Option<u64>) -> Result<(), String> {
+    match available {
+        Some(free) if free < FINE_DETAIL_RUN_CARD_MEMORY => Err(format!(
+            "Fine detail needs about {} of {card}'s memory free to start, and {} is free. Close other programs that use \
+             the graphics card, such as games, video editors or other AI tools, and try again.",
+            gb_tenths(FINE_DETAIL_RUN_CARD_MEMORY),
+            gb_tenths(free)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Binary gigabytes to a tenth, rounded down, as `nvidia-smi` and the card's maker count them: a need is never shown
+/// smaller, nor what is free larger, than it is.
+fn gb_tenths(bytes: u64) -> String {
+    let tenths = bytes.saturating_mul(10) >> 30;
+    format!("{}.{} GB", tenths / 10, tenths % 10)
+}
+
 /// Memory as it is sold: binary gigabytes, whole, to the nearest (Windows shows a 16 GB PC a little less).
 fn gb_memory(bytes: u64) -> String {
     format!("{} GB", bytes.saturating_add(512 << 20) >> 30)
@@ -287,6 +313,17 @@ mod tests {
         assert!(small_pc.refusal.is_some_and(|r| r.contains("this PC")) && small_pc.unread_card.is_none());
         let no_disk = fine_detail_room(&unread, Some(1), 12_000_000_000);
         assert!(no_disk.refusal.is_some_and(|r| r.contains("free")) && no_disk.unread_card.is_none());
+    }
+
+    #[test]
+    fn a_run_needs_the_cards_memory_free_now_and_says_how_much_is() {
+        assert!(fine_detail_run_fits("Some GPU", Some(FINE_DETAIL_RUN_CARD_MEMORY)).is_ok(), "exactly enough");
+        assert!(fine_detail_run_fits("Some GPU", Some(20 << 30)).is_ok());
+        assert!(fine_detail_run_fits("Some GPU", None).is_ok(), "unread, nothing is refused");
+        // The run that ran out of memory: 7.7 GB free beside another program.
+        let short = fine_detail_run_fits("Some GPU", Some(7842 << 20)).err().unwrap_or_default();
+        assert!(short.contains("Some GPU") && short.contains("7.6 GB") && short.contains("8.1 GB"), "{short}");
+        assert!(fine_detail_run_fits("Some GPU", Some(0)).is_err(), "nothing free");
     }
 
     #[test]

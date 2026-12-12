@@ -160,8 +160,9 @@ figures count them.
 - **Each further tile was slower than on the RTX 3070** (about 57 s against 46–48 s), although the RTX 3090 is the
   faster card. Not looked into; the two runs differ in system, driver and Vulkan stack.
 - **A card shared with another program runs out of memory.** With a language model server holding 14.5 GB of the card,
-  both the app and the CLI failed with `wgpu error: Out of Memory`. RePixel checks the card's total memory, not what is
-  free.
+  both the app and the CLI failed with `wgpu error: Out of Memory`. Since then a run on Linux first checks that
+  8.1 GB of the card is free, counting what RePixel already holds, and otherwise stops before its first tile and says
+  how much is free ([progress](progress/2026-12-12-fine-detail-free-card-memory.md)).
 - **Installing** from the app's window downloaded, converted and installed the model; it was not timed.
 
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)

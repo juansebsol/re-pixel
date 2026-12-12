@@ -21,11 +21,48 @@ pub struct Card {
 pub(crate) fn this_card() -> Option<Card> {
     static CARD: OnceLock<Option<Card>> = OnceLock::new();
     CARD.get_or_init(|| {
-        let card = repixel_upscale_diffusion::graphics_card()?;
+        let card = graphics_card()?;
         let memory = card_memory(&card);
         Some(Card { name: card.name, memory })
     })
     .clone()
+}
+
+/// The graphics card Burn's work runs on, as its graphics route reports it, read once.
+fn graphics_card() -> Option<repixel_upscale_diffusion::GraphicsCard> {
+    static CARD: OnceLock<Option<repixel_upscale_diffusion::GraphicsCard>> = OnceLock::new();
+    CARD.get_or_init(repixel_upscale_diffusion::graphics_card).clone()
+}
+
+/// How much of this computer's graphics card the fine-detail model could have now, in bytes: what is free on it plus
+/// what this RePixel already holds there (a model loaded by an earlier run). `None` where it cannot be read: off Linux,
+/// and on a Linux card whose driver reports neither in sysfs nor through `nvidia-smi`. Read afresh each time.
+#[cfg(target_os = "linux")]
+pub(crate) fn available_now() -> Option<u64> {
+    let card = graphics_card()?;
+    let address = card.address.as_deref().filter(|a| is_pci_address(a))?;
+    let sysfs = |name: &str| std::fs::read_to_string(format!("/sys/bus/pci/devices/{address}/{name}")).ok();
+    if let (Some(total), Some(used)) = (sysfs("mem_info_vram_total"), sysfs("mem_info_vram_used")) {
+        // AMD's driver: the card's own figures, and this process's from its open handles on the card.
+        let free = sysfs_bytes(&total)?.checked_sub(used.trim().parse::<u64>().ok()?)?;
+        let handles = std::fs::read_dir("/proc/self/fdinfo").ok()?;
+        let texts = handles.filter_map(Result::ok).filter_map(|entry| std::fs::read_to_string(entry.path()).ok());
+        return Some(free.saturating_add(fdinfo_vram(texts, address)));
+    }
+    match card.pci {
+        Some((NVIDIA, _)) => {
+            let free = nvidia_smi("--query-gpu=memory.free", address).as_deref().and_then(nvidia_smi_mib)?;
+            let apps = nvidia_smi("--query-compute-apps=pid,used_memory", address).unwrap_or_default();
+            Some(free.saturating_add(nvidia_smi_own(&apps, std::process::id())))
+        }
+        _ => None,
+    }
+}
+
+/// Off Linux nothing is read: on Windows the driver lends the PC's memory to a full card, and a Mac's card shares it.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn available_now() -> Option<u64> {
+    None
 }
 
 /// The file, beside the fine-detail model's files, that names the graphics card a person chose to run Fine detail on
@@ -80,14 +117,56 @@ const NVIDIA: u32 = 0x10de;
 /// The card's memory as `nvidia-smi` reports it for the card at `address`, in bytes.
 #[cfg(target_os = "linux")]
 fn nvidia_smi_memory(address: &str) -> Option<u64> {
+    nvidia_smi("--query-gpu=memory.total", address).as_deref().and_then(nvidia_smi_bytes)
+}
+
+/// What `nvidia-smi` answers to `query` for the card at `address`, as CSV without a header or units; `None` where it
+/// cannot be run or fails. Run without a shell.
+#[cfg(target_os = "linux")]
+fn nvidia_smi(query: &str, address: &str) -> Option<String> {
     let output = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits", "-i", address])
+        .args([query, "--format=csv,noheader,nounits", "-i", address])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    nvidia_smi_bytes(&String::from_utf8_lossy(&output.stdout))
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// What the process `pid` holds of the card in `nvidia-smi`'s `pid,used_memory` lines (mebibytes), in bytes.
+#[cfg(any(target_os = "linux", test))]
+fn nvidia_smi_own(text: &str, pid: u32) -> u64 {
+    text.lines()
+        .filter_map(|line| line.split_once(','))
+        .filter(|(p, _)| p.trim().parse::<u32>().ok() == Some(pid))
+        .filter_map(|(_, m)| m.trim().parse::<u64>().ok())
+        .fold(0u64, |sum, m| sum.saturating_add(m.saturating_mul(1 << 20)))
+}
+
+/// What this process holds of the card at `address`, in bytes, from the texts of its `/proc/self/fdinfo` entries: the
+/// `drm-memory-vram` of each DRM client on that card (`drm-pdev`), once per client (`drm-client-id`), however many
+/// handles it has open.
+#[cfg(any(target_os = "linux", test))]
+fn fdinfo_vram(texts: impl IntoIterator<Item = String>, address: &str) -> u64 {
+    let mut clients = std::collections::BTreeMap::new();
+    for text in texts {
+        let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(str::trim));
+        if field("drm-pdev") != Some(address) {
+            continue;
+        }
+        let (Some(client), Some(vram)) = (field("drm-client-id"), field("drm-memory-vram")) else { continue };
+        let mut parts = vram.split_whitespace();
+        let unit = match parts.nth(1) {
+            None => 1,
+            Some("KiB") => 1 << 10,
+            Some("MiB") => 1 << 20,
+            Some(_) => continue,
+        };
+        let Some(bytes) = vram.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).and_then(|n| n.checked_mul(unit)) else { continue };
+        clients.insert(client.to_owned(), bytes);
+    }
+    clients.values().fold(0u64, |sum, b| sum.saturating_add(*b))
 }
 
 /// Whether `text` is a PCI address as `domain:bus:device.function` (`0000:01:00.0`), and nothing else, before it is
@@ -107,9 +186,15 @@ fn sysfs_bytes(text: &str) -> Option<u64> {
 /// `nvidia-smi`'s `memory.total` without units: mebibytes, in decimal, one card's line. A zero is no figure.
 #[cfg(any(target_os = "linux", test))]
 fn nvidia_smi_bytes(text: &str) -> Option<u64> {
+    nvidia_smi_mib(text).filter(|b| *b > 0)
+}
+
+/// One card's figure in `nvidia-smi`'s mebibytes without units (`memory.free`, which can be zero), in bytes.
+#[cfg(any(target_os = "linux", test))]
+fn nvidia_smi_mib(text: &str) -> Option<u64> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let (Some(line), None) = (lines.next(), lines.next()) else { return None };
-    line.parse::<u64>().ok().filter(|m| *m > 0).and_then(|m| m.checked_mul(1 << 20))
+    line.parse::<u64>().ok().and_then(|m| m.checked_mul(1 << 20))
 }
 
 /// Elsewhere nothing is read: a Mac's memory is its card's.
@@ -207,6 +292,25 @@ mod tests {
         for not in ["01:00.0", "0000:01:00", "0000:01:00.0/../..", "0000:01:00.0 -x", "", "000g:01:00.0"] {
             assert!(!is_pci_address(not), "{not:?} is no PCI address");
         }
+    }
+
+    #[test]
+    fn what_this_process_holds_of_a_card_is_counted_once_and_only_on_that_card() {
+        assert_eq!(nvidia_smi_mib("0\n"), Some(0), "nothing free is a figure, not an unread one");
+        let apps = "2219, 323\n4242, 2659\n4242, 100\n795609, 14518\n";
+        assert_eq!(nvidia_smi_own(apps, 4242), (2659 + 100) << 20, "every line of this process");
+        assert_eq!(nvidia_smi_own(apps, 1), 0, "a process not on the card holds none of it");
+        let handle = |pdev: &str, client: u32, vram: &str| {
+            format!("pos:\t0\ndrm-driver:\tamdgpu\ndrm-pdev:\t{pdev}\ndrm-client-id:\t{client}\ndrm-memory-vram:\t{vram}\n")
+        };
+        let texts = vec![
+            handle("0000:03:00.0", 7, "2048 KiB"),
+            handle("0000:03:00.0", 7, "2048 KiB"),
+            handle("0000:03:00.0", 9, "3 MiB"),
+            handle("0000:17:00.0", 11, "4096 KiB"),
+            "pos:\t0\nflags:\t02\n".to_owned(),
+        ];
+        assert_eq!(fdinfo_vram(texts, "0000:03:00.0"), (2 + 3) << 20, "one client's two handles count once; another card not at all");
     }
 
     #[test]

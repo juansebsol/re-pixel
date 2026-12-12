@@ -285,6 +285,18 @@ impl Inference {
         }
     }
 
+    /// Whether a run of `model` may start now, asked once before its first tile; a sentence saying why not. Fine
+    /// detail on a PC needs [`room::FINE_DETAIL_RUN_CARD_MEMORY`] of its graphics card free, counting what RePixel
+    /// already holds there. Read on Linux only ([`card::available_now`]); elsewhere, and for the other models, nothing
+    /// is asked.
+    pub fn before_run(&self, model: UpscaleModel) -> Result<(), String> {
+        if model != UpscaleModel::FineDetail || room::System::HERE != room::System::Pc {
+            return Ok(());
+        }
+        let Some(card) = card::this_card() else { return Ok(()) };
+        room::fine_detail_run_fits(&card.name, card::available_now())
+    }
+
     /// Whether `model` can run now, as the shared client resolves its tool. Fine detail is unavailable where this
     /// computer does not meet its requirements, whatever the shared store holds ([`room`]).
     pub fn status(&self, model: UpscaleModel) -> UpscaleStatus {
