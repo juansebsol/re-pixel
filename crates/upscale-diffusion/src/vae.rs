@@ -16,6 +16,11 @@
 //! Large convolutions run in strips of output rows. Autotune times every convolution shape once per run of the app,
 //! including a direct convolution that never wins and takes up to 27 s on a whole 1024-px layer; on strips of 4096
 //! output pixels the first tile's tuning drops from about seven minutes to under one, and a warm tile is no slower.
+//!
+//! On Linux the stride-1 convolutions run as matrix products instead ([`Conv::forward_as_products`]): on an RTX 3090
+//! Burn's convolution kernels (WGSL) reach about 1 trillion operations a second against 5 to 9 for its matrix
+//! products, and a 1024-px tile's encode and decode take 3.1 s instead of 49 s, closer to the publisher's results
+//! (48.1 dB against 43.8 dB on its reference crop).
 
 use crate::Fault;
 use crate::config::{LATENT_CHANNELS, VAE_FACTOR};
@@ -39,10 +44,16 @@ struct Conv {
     bias: Tensor<1>,
     stride: usize,
     pad: usize,
+    /// The weights as one matrix, `[out, k·k·in]` in (row, column, channel) order, where the convolution runs as
+    /// matrix products ([`GEMM_CONVOLUTIONS`]); `None` elsewhere.
+    matrix: Option<Tensor<2>>,
 }
 
 impl Conv {
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        if let Some(matrix) = &self.matrix {
+            return self.forward_as_products(x, matrix, GEMM_COLUMN_ELEMENTS);
+        }
         let [_, c, h, w] = x.dims();
         let k = self.weight.dims()[2];
         let (s, p) = (self.stride, self.pad);
@@ -69,7 +80,49 @@ impl Conv {
         }
         Tensor::cat(strips, 2)
     }
+
+    /// The convolution as matrix products, one per strip of output rows: the k² shifted views of the padded input
+    /// stacked into `[k·k·in, rows·width]` (im2col), multiplied by the weights' matrix. Stride 1 only. The same sums
+    /// as Burn's convolution, in another order. A strip's stacked inputs hold at most `budget` elements.
+    fn forward_as_products(&self, x: Tensor<4>, matrix: &Tensor<2>, budget: usize) -> Tensor<4> {
+        let [_, c, h, w] = x.dims();
+        let [out, _, k, _] = self.weight.dims();
+        let p = self.pad;
+        let bias = self.bias.clone().reshape([out, 1]);
+        if k == 1 {
+            let y = matrix.clone().matmul(x.reshape([c, h * w])) + bias;
+            return y.reshape([1, out, h, w]);
+        }
+        let x = if p > 0 { x.pad((p, p, p, p), PadMode::Constant(0.0)) } else { x };
+        let (ho, wo) = (h + 2 * p - k + 1, w + 2 * p - k + 1);
+        let rows = (budget / (k * k * c * wo).max(1)).max(1);
+        let mut strips = Vec::with_capacity(ho.div_ceil(rows));
+        let mut r = 0;
+        while r < ho {
+            let n = rows.min(ho - r);
+            let shifted: Vec<Tensor<2>> =
+                (0..k * k).map(|i| x.clone().slice([0..1, 0..c, r + i / k..r + i / k + n, i % k..i % k + wo]).reshape([c, n * wo])).collect();
+            let y = matrix.clone().matmul(Tensor::cat(shifted, 0)) + bias.clone();
+            strips.push(y.reshape([1, out, n, wo]));
+            r += n;
+        }
+        Tensor::cat(strips, 2)
+    }
 }
+
+/// A convolution's weights `[out, in, k, k]` as the matrix [`Conv::forward_as_products`] multiplies by.
+fn as_matrix(weight: &Tensor<4>) -> Tensor<2> {
+    let [out, input, k, _] = weight.dims();
+    weight.clone().permute([0, 2, 3, 1]).reshape([out, k * k * input])
+}
+
+/// Whether the stride-1 convolutions run as matrix products ([`Conv::forward_as_products`]): on Linux, where Burn's
+/// convolution kernels reach about a sixth of its matrix products' speed on an RTX 3090 (docs/hardware-support.md).
+/// Elsewhere Burn's own convolution, as measured there.
+const GEMM_CONVOLUTIONS: bool = cfg!(target_os = "linux");
+/// The most elements a strip's stacked inputs may hold (64 Mi: 128 MB in f16, 256 MB in f32); twice as many is no
+/// faster on an RTX 3090.
+const GEMM_COLUMN_ELEMENTS: usize = 64 << 20;
 
 struct Norm {
     scale: Tensor<4>,
@@ -172,12 +225,9 @@ impl Builder<'_> {
         let bias = self.floats(&format!("{prefix}.bias"), &[out])?;
         // The down-sampling convolutions pad on the right and bottom themselves; the others pad by half the kernel.
         let pad = if stride == 1 { k / 2 } else { 0 };
-        let conv = Conv {
-            weight: Tensor::<4>::from_data(TensorData::new(weight, [out, input, k, k]), self.device).cast(self.dtype),
-            bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), self.device).cast(self.dtype),
-            stride,
-            pad,
-        };
+        let weight = Tensor::<4>::from_data(TensorData::new(weight, [out, input, k, k]), self.device).cast(self.dtype);
+        let matrix = (GEMM_CONVOLUTIONS && stride == 1).then(|| as_matrix(&weight));
+        let conv = Conv { weight, bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), self.device).cast(self.dtype), stride, pad, matrix };
         Ok((conv, out))
     }
 
@@ -403,5 +453,41 @@ impl Vae {
         let v = img.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the picture back: {e:?}")));
         self.device.memory_cleanup();
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tensor of `shape` from integer arithmetic, values in -1..1.
+    fn pattern<const D: usize>(shape: [usize; D], seed: usize, device: &Device) -> Tensor<D> {
+        let n = shape.iter().product::<usize>();
+        let v: Vec<f32> = (0..n).map(|i| ((i * 2_654_435_761 + seed * 40_503) % 2001) as f32 / 1000.0 - 1.0).collect();
+        Tensor::<D>::from_data(TensorData::new(v, shape), device)
+    }
+
+    #[test]
+    fn convolutions_as_matrix_products_give_burns_convolution() {
+        if !crate::runner::graphics_card_answers() {
+            eprintln!("skipped: no graphics card answered");
+            return;
+        }
+        let device = Device::default();
+        let (c, out, h, w) = (32, 24, 37, 29);
+        let x = pattern([1, c, h, w], 1, &device);
+        for (k, budget) in [(3, 64 << 20), (3, 9 * c * w * 5), (3, 1), (1, 64 << 20)] {
+            let weight = pattern([out, c, k, k], 2, &device);
+            let bias = pattern([out], 3, &device);
+            let matrix = as_matrix(&weight);
+            let conv = Conv { weight: weight.clone(), bias: bias.clone(), stride: 1, pad: k / 2, matrix: None };
+            let ours = conv.forward_as_products(x.clone(), &matrix, budget);
+            let burns = conv2d(x.clone(), weight, Some(bias), ConvOptions::new([1, 1], [k / 2, k / 2], [1, 1], 1));
+            assert_eq!(ours.dims(), burns.dims(), "{k}×{k}, strips of {budget} elements");
+            let diff = (ours - burns.clone()).abs().max().into_scalar::<f32>();
+            let size = burns.abs().max().into_scalar::<f32>();
+            // Sums of up to 288 products of values below 1, in f32, in another order.
+            assert!(diff <= size * 1e-5, "{k}×{k}, strips of {budget} elements: {diff} off, of {size}");
+        }
     }
 }

@@ -25,8 +25,8 @@ pub enum UpscaleModel {
     PhotoFast,
     /// Kandinsky ImageSR 2.0: a one-step diffusion model that draws plausible new detail at 1×, 2× or 4×, at a
     /// strength from 0 to [`MAX_CREATIVITY`]. The most detail and by far the slowest (about 40 s a 1024-px tile on an
-    /// M4, 45 s on an RTX 3070); a Mac with 16 GB of memory, or a Windows or Linux PC with 16 GB and a graphics card with 8 GB
-    /// of its own. It can add features the picture never had. Chosen through
+    /// M4, 45 s on an RTX 3070 on Windows, 8 s on an RTX 3090 on Linux); a Mac with 16 GB of memory, or a Windows or
+    /// Linux PC with 16 GB and a graphics card with 8 GB of its own. It can add features the picture never had. Chosen through
     /// commands and the command line; the panel offers it once its interface is built.
     FineDetail,
 }

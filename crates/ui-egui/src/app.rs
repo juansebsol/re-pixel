@@ -982,7 +982,13 @@ fn needs_lines(tr: &Tr, needs: &repixel_engine::Needs) -> Vec<String> {
         }
     }
     if let Some(tile) = needs.seconds_per_tile {
-        let on = if cfg!(target_os = "macos") { tr.t("on an Apple M4") } else { tr.t("on an RTX 3070") };
+        let on = if cfg!(target_os = "macos") {
+            tr.t("on an Apple M4")
+        } else if cfg!(target_os = "linux") {
+            tr.t("on an RTX 3090")
+        } else {
+            tr.t("on an RTX 3070")
+        };
         let mut time = format!("{} {} {on}", tr.t("Each 1024-pixel square of the result takes about"), crate::panels::duration_text(tr, tile));
         if let Some(setup) = needs.setup_seconds {
             time.push_str(&format!(

@@ -34,8 +34,14 @@ use burn::tensor::{FloatDType, TensorData, f16};
 
 /// The epsilon of the modulated layer norms.
 const LAYER_NORM_EPS: f64 = 1e-5;
-/// The most one attention call's score matrix may take, counted in f32: as many heads go in at once as fit.
-const ATTENTION_SCORE_BYTES: usize = 64 << 20;
+/// The most one attention call's score matrix may take, counted in f32: as many heads go in at once as fit. One head
+/// on a 1024-px tile (64 MB); on Linux four (256 MB), which on an RTX 3090 takes the step from 7–8 s, varying, to a
+/// steady 4.4 s, the card's peak unchanged (docs/hardware-support.md).
+const ATTENTION_SCORE_BYTES: usize = if cfg!(target_os = "linux") { 256 << 20 } else { 64 << 20 };
+/// Whether the 8-bit layers' products and the attention run in f16 where the card computes in f16 and not in bf16
+/// (on Linux): about twice as fast on an RTX 3090 for the step, and as close to the publisher's results (48.06 dB
+/// against 48.09 dB in f32 on its reference crop). Elsewhere f32, as measured on Windows (RTX 3070).
+const HALF_PRODUCTS: bool = cfg!(target_os = "linux");
 
 /// The activations' type between steps: BF16, as in the publisher's pipeline, where `device` computes in it; f32
 /// elsewhere.
@@ -43,10 +49,22 @@ pub(crate) fn activations(device: &Device) -> FloatDType {
     if device.supports_dtype(FloatDType::BF16) { FloatDType::BF16 } else { FloatDType::F32 }
 }
 
+/// Whether the products and the attention run in f16 here, with `activations` between steps: where
+/// [`HALF_PRODUCTS`], the activations are f32 (the card has no bf16) and `device` computes in f16.
+fn half(device: &Device, activations: FloatDType) -> bool {
+    HALF_PRODUCTS && activations == FloatDType::F32 && device.supports_dtype(FloatDType::F16)
+}
+
+/// The type the 8-bit layers multiply in: f16 where [`half`], otherwise f32.
+fn products(device: &Device, activations: FloatDType) -> FloatDType {
+    if half(device, activations) { FloatDType::F16 } else { FloatDType::F32 }
+}
+
 /// A linear layer, `y = x Wᵀ + b`, with W kept transposed (`[in, out]`) and b as a row (`[1, out]`).
 enum Linear {
-    /// 8-bit weights; the bias in f32. Multiplies in f32 and gives `output`, the activations' type.
-    Quantized { weight: Tensor<2>, bias: Option<Tensor<2>>, output: FloatDType },
+    /// 8-bit weights; the bias in f32. Multiplies in `products` (f32, or f16 where [`products`] says) and gives
+    /// `output`, the activations' type.
+    Quantized { weight: Tensor<2>, bias: Option<Tensor<2>>, products: FloatDType, output: FloatDType },
     /// Weights and bias in `dtype` (the activations' type, or f32).
     Plain { weight: Tensor<2>, bias: Option<Tensor<2>>, dtype: FloatDType },
 }
@@ -55,8 +73,11 @@ impl Linear {
     /// `x`: `[tokens, in]`. The result `[tokens, out]` in the activations' type (quantized) or the layer's own.
     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         match self {
-            Linear::Quantized { weight, bias, output } => {
-                let y = x.cast(FloatDType::F32).matmul(weight.clone());
+            Linear::Quantized { weight, bias, products, output } => {
+                let y = match products {
+                    FloatDType::F32 => x.cast(FloatDType::F32).matmul(weight.clone()),
+                    half => x.cast(*half).matmul(weight.clone()).cast(FloatDType::F32),
+                };
                 match bias {
                     Some(b) => y + b.clone(),
                     None => y,
@@ -141,9 +162,12 @@ impl HostLinear {
     fn upload(&self, device: &Device, activations: FloatDType) -> Linear {
         let row = |b: &TensorData| card::<1>(b, device).unsqueeze_dim::<2>(0);
         match self {
-            HostLinear::Quantized { weight, bias } => {
-                Linear::Quantized { weight: card::<2>(weight, device).transpose(), bias: bias.as_ref().map(row), output: activations }
-            }
+            HostLinear::Quantized { weight, bias } => Linear::Quantized {
+                weight: card::<2>(weight, device).transpose(),
+                bias: bias.as_ref().map(row),
+                products: products(device, activations),
+                output: activations,
+            },
             HostLinear::Plain { weight, bias, kind } => {
                 let dtype = if *kind == Kind::F32 { FloatDType::F32 } else { activations };
                 Linear::Plain { weight: card::<2>(weight, device).cast(dtype).transpose(), bias: bias.as_ref().map(|b| row(b).cast(dtype)), dtype }
@@ -440,16 +464,21 @@ impl BurnTransformer {
         // Given a scale, Burn always takes its plain attention (see the top).
         let options = || AttentionModuleOptions { scale: Some(1.0 / (d as f64).sqrt()), ..AttentionModuleOptions::default() };
         let per = (ATTENTION_SCORE_BYTES / (t * t * 4).max(1)).clamp(1, h);
-        if per == h {
-            return attention(q, k, v, None, None, options());
-        }
-        let mut parts = Vec::with_capacity(h.div_ceil(per));
-        for start in (0..h).step_by(per) {
-            let heads = start..(start + per).min(h);
-            let part = |x: &Tensor<4>| x.clone().slice([0..1, heads.clone(), 0..t, 0..d]);
-            parts.push(attention(part(&q), part(&k), part(&v), None, None, options()));
-        }
-        Tensor::cat(parts, 1)
+        // In f16 where [`half`], and back; otherwise in the activations' type, as they come.
+        let half = half(&self.device, self.activations);
+        let (q, k, v) = if half { (q.cast(FloatDType::F16), k.cast(FloatDType::F16), v.cast(FloatDType::F16)) } else { (q, k, v) };
+        let a = if per == h {
+            attention(q, k, v, None, None, options())
+        } else {
+            let mut parts = Vec::with_capacity(h.div_ceil(per));
+            for start in (0..h).step_by(per) {
+                let heads = start..(start + per).min(h);
+                let part = |x: &Tensor<4>| x.clone().slice([0..1, heads.clone(), 0..t, 0..d]);
+                parts.push(attention(part(&q), part(&k), part(&v), None, None, options()));
+            }
+            Tensor::cat(parts, 1)
+        };
+        if half { a.cast(self.activations) } else { a }
     }
 
     fn block(&self, b: &Block, x: Tensor<2>, row: usize) -> Tensor<2> {

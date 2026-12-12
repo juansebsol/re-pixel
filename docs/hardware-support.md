@@ -144,26 +144,62 @@ figures count them.
 
 | | CLI, 4× on a 512-px crop of the sample |
 |---|---|
-| Tiles | 10, all finished (the CLI's estimate before the run said 9) |
-| First tile (the model loaded and its kernels chosen) | 97 s |
-| Each further tile | 56–58 s |
-| The whole run | 611 s (10.2 minutes); the CLI estimated about 8 minutes from the RTX 3070's figures |
-| The process's card memory, first tile | 8.1 GB at peak |
-| The same, every further tile | at most 6.5 GB |
-| The whole card (`nvidia-smi`), peak | 9.9 of 24 GB |
-| The PC's memory in use (the whole system, `free`) | rose by at most 5.9 GB |
+| | Before | Since the Linux speed-up (below) |
+|---|---|---|
+| Tiles | 10, all finished (the CLI's estimate before the run said 9) | 10, all finished |
+| First tile (the model loaded and its kernels chosen) | 97 s | 36.5 s |
+| Each further tile | 56–58 s | 7.6–7.7 s |
+| The whole run | 611 s (10.2 minutes) | 106 s (1.8 minutes) |
+| The process's card memory, first tile | 8.1 GB at peak | 8.1 GB at peak (8294 MiB) |
+| The same, every further tile | at most 6.5 GB | not measured apart |
+| The whole card (`nvidia-smi`), peak | 9.9 of 24 GB | 10.0 of 24 GB |
+| The PC's memory in use (the whole system, `free`) | rose by at most 5.9 GB | not measured |
 
 - **The result** was clean: sharp hair, skin and jewellery, and no seams between tiles.
 - **The first tile needed more of the card than on the RTX 3070** (8.1 GB against 7.1 GB), so an 8 GB card's limit
   may not hold on Linux. It is not known whether that is because NVIDIA's Linux driver cannot borrow the PC's memory
   as Windows' can, or because the memory pool grows to what the card has. No 8 GB card has been tried on Linux.
 - **Each further tile was slower than on the RTX 3070** (about 57 s against 46–48 s), although the RTX 3090 is the
-  faster card. Not looked into; the two runs differ in system, driver and Vulkan stack.
+  faster card. The cause was Burn's convolution kernels, below; since the speed-up a tile takes about 7.7 s.
 - **A card shared with another program runs out of memory.** With a language model server holding 14.5 GB of the card,
   both the app and the CLI failed with `wgpu error: Out of Memory`. Since then a run on Linux first checks that
   8.1 GB of the card is free, counting what RePixel already holds, and otherwise stops before its first tile and says
   how much is free ([progress](progress/2026-12-12-fine-detail-free-card-memory.md)).
 - **Installing** from the app's window downloaded, converted and installed the model; it was not timed.
+
+### The Linux speed-up (2026-12-12)
+
+One warm 1024-px tile (the publisher's reference crop at 4×, strength 4, `the_real_model_matches_the_publishers_pipeline`
+in a release build), each part timed apart, and its distance from the publisher's result:
+
+| Part of a tile | Before | After |
+|---|---|---|
+| VAE encode | 18.6 s | 1.8 s |
+| Transformer step (weights to the card included) | 7–10 s, varying | 4.4 s |
+| VAE decode | 30.0 s | 1.4 s |
+| **The tile** | **55.7 s** | **7.5 s** |
+| From the publisher's result (4×, strength 4) | 43.81 dB | 48.03 dB |
+
+- **The VAE's convolutions** took 49 of the 56 s. Burn's convolution kernels (WGSL) did about 1 trillion operations a
+  second on this card, against 5 to 9 for its matrix products: 0.35 s for one 3×3, 128-channel convolution at
+  1024 × 1024. On Linux the stride-1 convolutions now run as matrix products (the 9 shifted inputs stacked, in strips
+  of at most 64 Mi elements): 0.06 s for the same layer in f32, 0.03 s in f16. The tiles also come out closer to the
+  publisher's on every reference crop (2×: 43.49 → 46.03 dB; 1×: 41.96 → 45.72 dB; 4× at strength 8: 40.82 →
+  45.64 dB), so Burn's direct convolution was the less exact one, most likely in the f16 decoder.
+- **The transformer** multiplies its 8-bit layers and runs its attention in f16 on Linux (f32 before), and takes four
+  heads per attention call instead of one. One head at a time varied from 6.9 to 8.1 s a step; four, eight or all 20
+  at once gave a steady 4.4 s; the release run peaked at 8294 MiB of the card with four, no higher than before.
+- **Tried and not kept:**
+  - **Burn's SPIR-V route** (its `vulkan` feature, Linux only): f16 matrix products reach the tensor cores
+    (cooperative matrices), and a tile took 5.2 s. But every model shares the route, and the Photo model ran 30–50%
+    slower on it: 15–28 s a 512-px picture at 4× in one session, against 13–19 s on WGSL, for the same picture
+    (83.6 dB apart). Burn's tensor-core convolutions (implicit GEMM) declined every shape there.
+  - **Keeping the transformer on the card** between tiles (no taking turns): no faster (5.4 s against 5.2 s), and
+    9.2 GB of the card instead of 8.3 GB.
+  - **Larger convolution strips** (65536 output pixels instead of 4096): no faster.
+- **Windows and the Mac** keep the code they had: the speed-up is `cfg(target_os = "linux")`. Windows' WGSL route
+  would probably gain the same, but nothing has been measured there.
+- **The time shown before a run** on Linux is now this card's: 8 s a tile and 30 s more for the first.
 
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)
 

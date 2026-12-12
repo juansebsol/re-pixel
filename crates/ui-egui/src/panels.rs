@@ -257,6 +257,8 @@ fn estimate_line(tr: &crate::tr::Tr, outcome: &Outcome) -> Option<String> {
         tr.t("measured on this computer")
     } else if cfg!(target_os = "macos") {
         tr.t("typical on an Apple M4")
+    } else if cfg!(target_os = "linux") {
+        tr.t("typical on an RTX 3090")
     } else {
         tr.t("typical on an RTX 3070")
     };

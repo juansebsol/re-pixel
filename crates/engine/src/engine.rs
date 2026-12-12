@@ -53,10 +53,23 @@ pub struct Engine {
 
 /// What the fine-detail model takes before anything is measured here, in seconds: a tile, sustained, and what the first
 /// tile after the app starts adds. On a Mac as a base Apple M4 takes them (docs/design/kandinsky-imagesr.md, steps 1
-/// and 2); on a PC as an RTX 3070 takes them, the model taking turns on its card: 44–47 s a tile, and 124 s for the
-/// first, loading included (docs/progress/2026-12-09-fine-detail-on-pcs.md).
-const FINE_DETAIL_TILE_SECONDS: f32 = if cfg!(target_os = "macos") { 40.0 } else { 45.0 };
-const FINE_DETAIL_SETUP_SECONDS: f32 = if cfg!(target_os = "macos") { 60.0 } else { 80.0 };
+/// and 2); on a Windows PC as an RTX 3070 takes them, the model taking turns on its card: 44–47 s a tile, and 124 s for
+/// the first, loading included (docs/progress/2026-12-09-fine-detail-on-pcs.md); on a Linux PC as an RTX 3090 takes
+/// them: 7.6–7.7 s a tile, and 36.5 s for the first (docs/hardware-support.md).
+const FINE_DETAIL_TILE_SECONDS: f32 = if cfg!(target_os = "macos") {
+    40.0
+} else if cfg!(target_os = "linux") {
+    8.0
+} else {
+    45.0
+};
+const FINE_DETAIL_SETUP_SECONDS: f32 = if cfg!(target_os = "macos") {
+    60.0
+} else if cfg!(target_os = "linux") {
+    30.0
+} else {
+    80.0
+};
 
 impl Engine {
     /// An engine with an empty queue and default settings.
