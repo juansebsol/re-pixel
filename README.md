@@ -124,7 +124,7 @@ Requirements and packaging for each system: [docs/development.md](docs/developme
 - [Architecture](docs/architecture.md) · [Craft integration](docs/craft-integration.md) · [Automation](docs/automation.md)
 - [Model support](docs/model-support.md) · [Model licensing](docs/model-licensing.md) · [Hardware](docs/hardware-support.md)
 - [Dependency inventory](docs/dependency-inventory.md) · [Compatibility](docs/dependency-compatibility.md)
-- [Roadmap](ROADMAP.md) · [Decisions](docs/decisions/README.md) · [Progress](docs/progress/README.md)
+- [Roadmap](ROADMAP.md) · [Community requests](docs/community-requests.md) · [Decisions](docs/decisions/README.md) · [Progress](docs/progress/README.md)
 
 ## License
 
