@@ -74,5 +74,7 @@ The first tile held 8294 MiB of the card at its peak, as before (8316 MiB), so t
   changed (10.2 off) and with the strips shifted by a row (12.0 off).
 - Release CLI, `upscale --model fine-detail --scale 4 --crop 277,544,512,512 samples/sample-compressed.jpg`: 10 tiles,
   36.5 s for the first and 7.6–7.7 s each after; 106 s in all against 611 s.
+- **The app's window** with this build (debug, `cargo run -p repixel`): Fine detail on a picture of the tester's own
+  gave a good result.
 - **Not run:** Windows and macOS builds (their code paths are unchanged, but they were not built here); any other
-  card; the app's window with the new build.
+  card.
