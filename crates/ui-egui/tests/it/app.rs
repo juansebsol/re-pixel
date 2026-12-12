@@ -563,7 +563,7 @@ fn the_fine_detail_model_says_what_it_is_and_its_download_shows_what_it_needs_fi
     // A window first, with what installing needs of the computer and how long the model takes; nothing asked yet.
     let shown = texts(&fixture);
     assert!(shown.iter().any(|t| t.starts_with("Installing needs about")), "the disk it needs: {shown:?}");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) {
         // A PC: its graphics card's own memory and the PC's.
         assert!(shown.iter().any(|t| t.starts_with("It runs on a graphics card with at least 8 GB of its own memory")), "the card it needs: {shown:?}");
         assert!(shown.iter().any(|t| t.starts_with("It also needs at least 16 GB of memory in the PC")), "the memory it needs: {shown:?}");

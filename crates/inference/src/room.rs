@@ -23,7 +23,7 @@ const PC_MEMORY_SEEN: u64 = 15 << 30;
 /// a gigabyte under is left for a driver that leaves out what it keeps for itself, and the next smaller cards have 6 GB.
 const CARD_MEMORY_SEEN: u64 = FINE_DETAIL_MIN_CARD_MEMORY - (512 << 20);
 /// Why Fine detail is refused on a system it has not been tested on.
-const NOT_TESTED: &str = "Fine detail runs on a Mac and on Windows PCs for now. On Linux it comes once it has been tested there.";
+const NOT_TESTED: &str = "Fine detail runs on a Mac and on Windows and Linux PCs for now.";
 /// Free disk kept beyond what an install writes, so the disk is never filled to the last byte.
 pub(crate) const DISK_MARGIN: u64 = 512 << 20;
 
@@ -32,9 +32,9 @@ pub(crate) const DISK_MARGIN: u64 = 512 << 20;
 pub(crate) enum System {
     /// A Mac: its graphics card shares the computer's memory.
     Mac,
-    /// A Windows PC: its graphics card has memory of its own, which the model needs as well as the PC's.
-    Windows,
-    /// Anything else (Linux): not offered until it has been tested there (docs/design/windows-linux.md).
+    /// A Windows or Linux PC: its graphics card has memory of its own, which the model needs as well as the PC's.
+    Pc,
+    /// Anything else (FreeBSD, say): not offered until it has been tested there (docs/design/windows-linux.md).
     Other,
 }
 
@@ -42,8 +42,8 @@ impl System {
     /// The system RePixel was built for.
     pub(crate) const HERE: System = if cfg!(target_os = "macos") {
         System::Mac
-    } else if cfg!(windows) {
-        System::Windows
+    } else if cfg!(any(windows, target_os = "linux")) {
+        System::Pc
     } else {
         System::Other
     };
@@ -62,11 +62,11 @@ pub(crate) struct Computer {
 }
 
 impl Computer {
-    /// This computer, with what was accepted in the models folder `models` where known. On Windows its graphics card
-    /// is opened the first time, and read once.
+    /// This computer, with what was accepted in the models folder `models` where known. On a PC its graphics card is
+    /// opened the first time, and read once.
     pub(crate) fn this_one(models: Option<&Path>) -> Self {
         let system = System::HERE;
-        let card = if system == System::Windows { card::this_card() } else { None };
+        let card = if system == System::Pc { card::this_card() } else { None };
         let card_accepted = match (&card, models) {
             (Some(Card { name, memory: None }), Some(models)) => card::accepted_card(models).as_deref() == Some(name.as_str()),
             _ => false,
@@ -77,7 +77,7 @@ impl Computer {
     /// The name of this PC's graphics card when its memory could not be read.
     pub(crate) fn unread_card(&self) -> Option<&str> {
         match &self.card {
-            Some(Card { name, memory: None }) if self.system == System::Windows => Some(name),
+            Some(Card { name, memory: None }) if self.system == System::Pc => Some(name),
             _ => None,
         }
     }
@@ -118,16 +118,16 @@ pub(crate) fn fine_detail_fits(computer: &Computer, free: Option<u64>, writes: u
     Ok(())
 }
 
-/// Whether Fine detail is offered on `computer` at all: on any Mac; on a Windows PC whose graphics card has at least
-/// [`FINE_DETAIL_MIN_CARD_MEMORY`] of its own (or whose card's memory could not be read, once the person accepted it at
-/// their own risk) and whose memory is at least [`FINE_DETAIL_MIN_MEMORY`]; nowhere else. Installing and running both
-/// ask, so a tool found in the shared store (one carried over from another computer, say) does not run where it is not
-/// offered either.
+/// Whether Fine detail is offered on `computer` at all: on any Mac; on a Windows or Linux PC whose graphics card has at
+/// least [`FINE_DETAIL_MIN_CARD_MEMORY`] of its own (or whose card's memory could not be read, once the person accepted
+/// it at their own risk) and whose memory is at least [`FINE_DETAIL_MIN_MEMORY`]; nowhere else. Installing and running
+/// both ask, so a tool found in the shared store (one carried over from another computer, say) does not run where it is
+/// not offered either.
 pub(crate) fn fine_detail_offered(computer: &Computer) -> Result<(), String> {
     match computer.system {
         System::Mac => Ok(()),
         System::Other => Err(NOT_TESTED.to_owned()),
-        System::Windows => {
+        System::Pc => {
             // What is known to fall short first: no acceptance lifts it.
             let mut short = Vec::new();
             match &computer.card {
@@ -198,7 +198,7 @@ pub enum UnreadCard {
 
 /// The fine-detail model's [`Room`] on `computer` for an install that writes `writes` bytes.
 pub(crate) fn fine_detail_room(computer: &Computer, free: Option<u64>, writes: u64) -> Room {
-    let pc = computer.system == System::Windows;
+    let pc = computer.system == System::Pc;
     let mut refusal = fine_detail_fits(computer, free, writes).err();
     let unread_card = match computer.unread_card() {
         None => None,
@@ -234,7 +234,7 @@ mod tests {
 
     fn pc(memory: Option<u64>, card: Option<(&str, Option<u64>)>) -> Computer {
         let card = card.map(|(name, memory)| Card { name: name.to_owned(), memory });
-        Computer { system: System::Windows, memory, card, card_accepted: false }
+        Computer { system: System::Pc, memory, card, card_accepted: false }
     }
 
     #[test]
@@ -244,8 +244,8 @@ mod tests {
         assert!(fine_detail_fits(&mac(Some(FINE_DETAIL_MIN_MEMORY / 2)), Some(u64::MAX), 0).is_err(), "an 8 GB Mac");
         assert!(fine_detail_fits(&mac(enough), Some(12_000_000_000), 12_000_000_000).is_err(), "no margin left");
         assert!(fine_detail_fits(&mac(None), None, u64::MAX).is_ok(), "what cannot be read refuses nothing");
-        let linux = Computer { system: System::Other, memory: enough, card: None, card_accepted: false };
-        assert!(fine_detail_room(&linux, Some(u64::MAX), 0).refusal.is_some(), "off the Mac and Windows, before any download");
+        let other = Computer { system: System::Other, memory: enough, card: None, card_accepted: false };
+        assert!(fine_detail_room(&other, Some(u64::MAX), 0).refusal.is_some(), "off the Mac and the PC, before any download");
         let short = fine_detail_room(&mac(enough), Some(12_000_000_000), 12_000_000_000);
         assert!(short.refusal.is_some() && short.disk > 12_000_000_000, "the room reports the refusal and the margin it needs");
         assert!(short.card_memory.is_none() && short.card_here.is_none(), "a Mac's card shares its memory");

@@ -176,7 +176,7 @@ pub enum Command {
     #[serde(rename = "models.install")]
     ModelsInstall { path: PathBuf },
     /// Downloads a model from its publisher and installs it, in the background. The face model's terms must be
-    /// accepted (`accept_terms`); `models.terms` shows every model's. On a Windows PC whose graphics card's memory
+    /// accepted (`accept_terms`); `models.terms` shows every model's. On a Windows or Linux PC whose graphics card's memory
     /// cannot be read, the fine-detail model is refused unless the person says the card has enough and accepts the
     /// risk (`accept_unread_card`, only where `models.terms` reports `unread_card: "may_accept"`); it is remembered
     /// for that card.
@@ -220,7 +220,7 @@ pub enum DownloadModel {
     /// The face restorer (GFPGAN v1.4) with its face finder (YuNet).
     Faces,
     /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB, or a
-    /// Windows PC with 16 GB and a graphics card with 8 GB of its own).
+    /// Windows or Linux PC with 16 GB and a graphics card with 8 GB of its own).
     FineDetail,
 }
 
@@ -391,7 +391,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         id: "enhance.set_model",
-        summary: "Choose the model: general (small, fast, for slightly soft photos), photo, web_photo (recompressed web photos), art, text, or fine_detail (draws new detail; slow, a Mac with 16 GB or a Windows PC with 16 GB and an 8 GB graphics card)",
+        summary: "Choose the model: general (small, fast, for slightly soft photos), photo, web_photo (recompressed web photos), art, text, or fine_detail (draws new detail; slow, a Mac with 16 GB or a Windows or Linux PC with 16 GB and an 8 GB graphics card)",
         kind: CommandKind::Change,
         args: Some(r#"{"model": "general" | "photo" | "web_photo" | "art" | "text" | "fine_detail"}"#),
         needs_selection: false,

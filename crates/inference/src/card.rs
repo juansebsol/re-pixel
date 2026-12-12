@@ -1,6 +1,9 @@
-//! The graphics card Fine detail runs on and, on Windows, how much memory of its own it has: the figure its display
-//! driver records in the registry (`HardwareInformation.qwMemorySize`, 64-bit; the older 32-bit figure stops at 4 GB),
-//! in the driver entry whose hardware id names the card's PCI vendor and device, whoever makes the card.
+//! The graphics card Fine detail runs on and, on a PC, how much memory of its own it has. On Windows: the figure its
+//! display driver records in the registry (`HardwareInformation.qwMemorySize`, 64-bit; the older 32-bit figure stops at
+//! 4 GB), in the driver entry whose hardware id names the card's PCI vendor and device, whoever makes the card. On
+//! Linux, by the card's PCI address: the figure its driver publishes in sysfs (`mem_info_vram_total`, AMD's driver),
+//! or for an NVIDIA card, whose driver publishes none there, the figure `nvidia-smi` (which comes with that driver)
+//! gives.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -19,7 +22,7 @@ pub(crate) fn this_card() -> Option<Card> {
     static CARD: OnceLock<Option<Card>> = OnceLock::new();
     CARD.get_or_init(|| {
         let card = repixel_upscale_diffusion::graphics_card()?;
-        let memory = card.pci.and_then(|(vendor, device)| driver_memory(vendor, device));
+        let memory = card_memory(&card);
         Some(Card { name: card.name, memory })
     })
     .clone()
@@ -51,6 +54,70 @@ pub(crate) fn set_accepted_card(models: &Path, card: Option<&str>) -> std::io::R
     }
 }
 
+/// On Windows, the memory the card's display driver records.
+#[cfg(windows)]
+fn card_memory(card: &repixel_upscale_diffusion::GraphicsCard) -> Option<u64> {
+    card.pci.and_then(|(vendor, device)| driver_memory(vendor, device))
+}
+
+/// On Linux, the memory the card's driver publishes for its PCI address: in sysfs where the driver puts it there, else
+/// for an NVIDIA card from `nvidia-smi`. `None` where neither answers (the person may then accept the card at their
+/// own risk, as on Windows).
+#[cfg(target_os = "linux")]
+fn card_memory(card: &repixel_upscale_diffusion::GraphicsCard) -> Option<u64> {
+    let address = card.address.as_deref().filter(|a| is_pci_address(a))?;
+    let sysfs = std::fs::read_to_string(format!("/sys/bus/pci/devices/{address}/mem_info_vram_total")).ok();
+    sysfs.as_deref().and_then(sysfs_bytes).or_else(|| match card.pci {
+        Some((NVIDIA, _)) => nvidia_smi_memory(address),
+        _ => None,
+    })
+}
+
+/// NVIDIA's PCI vendor id.
+#[cfg(target_os = "linux")]
+const NVIDIA: u32 = 0x10de;
+
+/// The card's memory as `nvidia-smi` reports it for the card at `address`, in bytes.
+#[cfg(target_os = "linux")]
+fn nvidia_smi_memory(address: &str) -> Option<u64> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits", "-i", address])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    nvidia_smi_bytes(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Whether `text` is a PCI address as `domain:bus:device.function` (`0000:01:00.0`), and nothing else, before it is
+/// put in a path or handed to a program.
+#[cfg(any(target_os = "linux", test))]
+fn is_pci_address(text: &str) -> bool {
+    let parts: Vec<&str> = text.split([':', '.']).collect();
+    matches!(parts.as_slice(), [d, b, s, f] if [(d, 4), (b, 2), (s, 2), (f, 1)].iter().all(|(p, n)| p.len() == *n && p.chars().all(|c| c.is_ascii_hexdigit())))
+}
+
+/// A sysfs memory figure: bytes, in decimal, on one line. A zero is no figure.
+#[cfg(any(target_os = "linux", test))]
+fn sysfs_bytes(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().filter(|b| *b > 0)
+}
+
+/// `nvidia-smi`'s `memory.total` without units: mebibytes, in decimal, one card's line. A zero is no figure.
+#[cfg(any(target_os = "linux", test))]
+fn nvidia_smi_bytes(text: &str) -> Option<u64> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (Some(line), None) = (lines.next(), lines.next()) else { return None };
+    line.parse::<u64>().ok().filter(|m| *m > 0).and_then(|m| m.checked_mul(1 << 20))
+}
+
+/// Elsewhere nothing is read: a Mac's memory is its card's.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn card_memory(_card: &repixel_upscale_diffusion::GraphicsCard) -> Option<u64> {
+    None
+}
+
 /// The display drivers' entries in the registry: one subkey per adapter the computer has had.
 #[cfg(windows)]
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -78,12 +145,6 @@ fn driver_memory(vendor: u32, device: u32) -> Option<u64> {
         })
         .collect();
     memory_of(entries, vendor, device)
-}
-
-/// Off Windows nothing is read: a Mac's memory is its card's, and Linux is not offered Fine detail.
-#[cfg(not(windows))]
-fn driver_memory(_vendor: u32, _device: u32) -> Option<u64> {
-    None
 }
 
 /// The memory of the card with these PCI ids among driver entries (hardware id, recorded memory): the smallest any
@@ -131,6 +192,21 @@ mod tests {
         stale.push((r"pci\ven_10de&dev_2484".to_owned(), None));
         assert_eq!(memory_of(stale, 0x10de, 0x2484), gb(6), "of two entries for one make, the smaller");
         assert_eq!(memory_of(vec![(r"pci\ven_10de&dev_24840".to_owned(), gb(8))], 0x10de, 0x2484), None, "ids are compared whole");
+    }
+
+    #[test]
+    fn linux_card_memory_figures_are_read_and_anything_else_is_not() {
+        assert_eq!(sysfs_bytes("2147483648\n"), Some(2 << 30), "AMD's sysfs figure, in bytes");
+        assert_eq!(nvidia_smi_bytes("24576\n"), Some(24 << 30), "nvidia-smi's, in mebibytes");
+        for junk in ["", "0", "[N/A]", "24576 MiB", "-1"] {
+            assert_eq!(sysfs_bytes(junk), None, "{junk:?}");
+            assert_eq!(nvidia_smi_bytes(junk), None, "{junk:?}");
+        }
+        assert_eq!(nvidia_smi_bytes("24576\n12288\n"), None, "two cards' figures are not one card's");
+        assert!(is_pci_address("0000:01:00.0") && is_pci_address("0000:6a:1f.7"));
+        for not in ["01:00.0", "0000:01:00", "0000:01:00.0/../..", "0000:01:00.0 -x", "", "000g:01:00.0"] {
+            assert!(!is_pci_address(not), "{not:?} is no PCI address");
+        }
     }
 
     #[test]
