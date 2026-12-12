@@ -63,4 +63,6 @@ row. It happens with the code before this change too: 2.0 s and 4.8 s on tiles 3
   tile 92.6 dB from the old code's, at most 1/255 apart.
 - Release CLI, three 512-px pictures at 4× with Photo in one session: 28, 10 and 8 s (before: 27–29, 13–14 and
   18–19 s). A second run had slow tiles (31, 17 and 16 s). The pictures are 81 dB from the old code's, at most 3/255.
-- **Not run:** Windows and macOS builds; any other card; the app's window.
+- **The app's window** with this change (debug build, together with #10 and #11): Photo worked as expected on the
+  tester's own pictures.
+- **Not run:** Windows and macOS builds; any other card.
