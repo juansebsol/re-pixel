@@ -38,7 +38,7 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 use burn::tensor::activation::{gelu, leaky_relu, sigmoid, softmax};
 use burn::tensor::module::conv2d;
-use burn::tensor::ops::ConvOptions;
+use burn::tensor::ops::{ConvOptions, PadMode};
 use safetensors::{Dtype, SafeTensors};
 
 /// The ε of every layer norm and batch norm, and of the queries' and keys' L2 norm, from the published graph.
@@ -87,14 +87,64 @@ struct Conv {
     bias: Tensor<1>,
     padding: usize,
     groups: usize,
+    /// The weights as one matrix, `[out, k·k·in]` in (row, column, channel) order, where the convolution runs as
+    /// matrix products ([`GEMM_CONVOLUTIONS`], not grouped); `None` elsewhere.
+    matrix: Option<Tensor<2>>,
 }
 
 impl Conv {
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        if let Some(matrix) = &self.matrix {
+            return self.forward_as_products(x, matrix, GEMM_COLUMN_ELEMENTS);
+        }
         let p = self.padding;
         conv2d(x, self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([1, 1], [p, p], [1, 1], self.groups))
     }
+
+    /// The convolution as matrix products, one per strip of output rows: the k² shifted views of the padded input
+    /// stacked into `[k·k·in, rows·width]` (im2col), multiplied by the weights' matrix. Not grouped, stride 1, padded
+    /// by half the kernel. The same sums as Burn's convolution, in another order. A strip's stacked inputs hold at most
+    /// `budget` elements.
+    fn forward_as_products(&self, x: Tensor<4>, matrix: &Tensor<2>, budget: usize) -> Tensor<4> {
+        let [_, c, h, w] = x.dims();
+        let [out, _, k, _] = self.weight.dims();
+        let p = self.padding;
+        let bias = self.bias.clone().reshape([out, 1]);
+        if k == 1 {
+            return (matrix.clone().matmul(x.reshape([c, h * w])) + bias).reshape([1, out, h, w]);
+        }
+        let x = if p > 0 { x.pad((p, p, p, p), PadMode::Constant(0.0)) } else { x };
+        let (ho, wo) = (h + 2 * p - k + 1, w + 2 * p - k + 1);
+        let rows = (budget / (k * k * c * wo).max(1)).max(1);
+        let mut strips = Vec::with_capacity(ho.div_ceil(rows));
+        let mut r = 0;
+        while r < ho {
+            let n = rows.min(ho - r);
+            let shifted: Vec<Tensor<2>> =
+                (0..k * k).map(|i| x.clone().slice([0..1, 0..c, r + i / k..r + i / k + n, i % k..i % k + wo]).reshape([c, n * wo])).collect();
+            strips.push((matrix.clone().matmul(Tensor::cat(shifted, 0)) + bias.clone()).reshape([1, out, n, wo]));
+            r += n;
+        }
+        Tensor::cat(strips, 2)
+    }
 }
+
+/// A convolution's weights `[out, in, k, k]` as the matrix [`Conv::forward_as_products`] multiplies by.
+fn as_matrix(weight: &Tensor<4>) -> Tensor<2> {
+    let [out, input, k, _] = weight.dims();
+    weight.clone().permute([0, 2, 3, 1]).reshape([out, k * k * input])
+}
+
+/// Whether the convolutions that are not grouped run as matrix products ([`Conv::forward_as_products`]): on Linux,
+/// where Burn's convolution kernels (WGSL) reach about a tenth of its matrix products' speed on an RTX 3090
+/// (docs/hardware-support.md). Elsewhere Burn's own convolution, as measured there. The depthwise convolutions keep it
+/// everywhere.
+const GEMM_CONVOLUTIONS: bool = cfg!(target_os = "linux");
+/// The fewest output channels a convolution runs as matrix products with: the last convolution, to RGB at the whole
+/// output size, is faster as Burn's convolution (4 ms against 36 ms for a 1024-px output).
+const GEMM_MIN_OUTPUT: usize = 16;
+/// The most elements a strip's stacked inputs may hold (64 Mi: 256 MB in f32).
+const GEMM_COLUMN_ELEMENTS: usize = 64 << 20;
 
 /// The convolution `prefix` of `[out, input, k, groups]` (weights `[out, input / groups, k, k]`), with the batch norm
 /// `norm` after it folded in when given.
@@ -113,12 +163,9 @@ fn conv(st: &SafeTensors<'_>, prefix: &str, norm: Option<&str>, [out, input, k, 
             bias[o] = (bias[o] - mean[o]) * s + shift[o];
         }
     }
-    Ok(Conv {
-        weight: Tensor::<4>::from_data(TensorData::new(weight, [out, input / groups, k, k]), device),
-        bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), device),
-        padding: k / 2,
-        groups,
-    })
+    let weight = Tensor::<4>::from_data(TensorData::new(weight, [out, input / groups, k, k]), device);
+    let matrix = (GEMM_CONVOLUTIONS && groups == 1 && out >= GEMM_MIN_OUTPUT).then(|| as_matrix(&weight));
+    Ok(Conv { weight, bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), device), padding: k / 2, groups, matrix })
 }
 
 /// A linear layer, its weight transposed for `x · W`.
@@ -339,6 +386,28 @@ fn roll(x: Tensor<3>, dy: usize, dx: usize) -> Tensor<3> {
     if dx.is_multiple_of(w) { x } else { Tensor::cat(vec![x.clone().narrow(2, w - dx % w, dx % w), x.narrow(2, 0, w - dx % w)], 2) }
 }
 
+/// The shifted windows' attention masks, `[windows, 1, n, n]` (−100 between positions from different regions, 0
+/// elsewhere), made on first use for each padded size and window and kept for the picture.
+#[derive(Default)]
+struct Masks(std::cell::RefCell<Vec<(MaskKey, Tensor<4>)>>);
+
+/// A mask's padded picture size (height, width) and window (height, width).
+type MaskKey = (usize, usize, (usize, usize));
+
+impl Masks {
+    fn get(&self, hp: usize, wp: usize, window: (usize, usize), device: &Device) -> Tensor<4> {
+        let key = (hp, wp, window);
+        if let Some((_, mask)) = self.0.borrow().iter().find(|(k, _)| *k == key) {
+            return mask.clone();
+        }
+        let labels = regions(hp, wp, window, device);
+        let differ = (labels.clone().unsqueeze_dim::<3>(1) - labels.unsqueeze_dim::<3>(2)).abs().clamp_max(1.0);
+        let mask: Tensor<4> = differ.mul_scalar(f64::from(MASK)).unsqueeze_dim(1);
+        self.0.borrow_mut().push((key, mask.clone()));
+        mask
+    }
+}
+
 /// The region of each position of each window, for the shifted windows of a `hp × wp` picture: three bands each way
 /// (all but the last window, the last window's first half, its second half), numbered row by row. `[windows, n]`.
 fn regions(hp: usize, wp: usize, (wh, ww): (usize, usize), device: &Device) -> Tensor<2> {
@@ -450,7 +519,7 @@ impl Dat {
     }
 
     /// The window attention of a spatial block: `qkv` `[h·w, 3·dim]` in, the attention's output `[h·w, dim]` out.
-    fn windows(&self, qkv: Tensor<2>, branches: &[Branch], shifted: bool, h: usize, w: usize, device: &Device) -> Tensor<2> {
+    fn windows(&self, qkv: Tensor<2>, branches: &[Branch], shifted: bool, (h, w): (usize, usize), masks: &Masks, device: &Device) -> Tensor<2> {
         let dim = self.dim;
         let half = dim / 2;
         let (hp, wp) = (h.div_ceil(PAD_TO) * PAD_TO, w.div_ceil(PAD_TO) * PAD_TO);
@@ -477,9 +546,7 @@ impl Dat {
             let (q, key, v) = (part(0), part(1), part(2));
             let mut attn = q.mul_scalar(1.0 / (d as f64).sqrt()).matmul(key.swap_dims(2, 3)) + b.bias.clone().unsqueeze_dim(0);
             if shifted {
-                let labels = regions(hp, wp, b.window, device);
-                let differ = (labels.clone().unsqueeze_dim::<3>(1) - labels.unsqueeze_dim::<3>(2)).abs().clamp_max(1.0);
-                attn = attn + differ.mul_scalar(f64::from(MASK)).unsqueeze_dim(1);
+                attn = attn + masks.get(hp, wp, b.window, device);
             }
             let out = softmax(attn, 3).matmul(v).swap_dims(1, 2).reshape([rows, cols, wh, ww, half]).permute([4, 0, 2, 1, 3]).reshape([half, hp, wp]);
             let out = if shifted { roll(out, dy, dx) } else { out };
@@ -488,20 +555,20 @@ impl Dat {
         Tensor::cat(outs, 0).transpose()
     }
 
-    fn block(&self, b: &Block, t: Tensor<2>, h: usize, w: usize, device: &Device) -> Tensor<2> {
-        let t = self.attend(b, t, h, w, device);
+    fn block(&self, b: &Block, t: Tensor<2>, h: usize, w: usize, masks: &Masks, device: &Device) -> Tensor<2> {
+        let t = self.attend(b, t, h, w, masks, device);
         self.feed(b, t, h, w)
     }
 
     /// The attention half of a block, with its residual.
-    fn attend(&self, b: &Block, t: Tensor<2>, h: usize, w: usize, device: &Device) -> Tensor<2> {
+    fn attend(&self, b: &Block, t: Tensor<2>, h: usize, w: usize, masks: &Masks, device: &Device) -> Tensor<2> {
         let dim = self.dim;
         let l = h * w;
         let qkv = b.mixing.qkv.forward(b.norm1.forward(t.clone()));
         let mixed = match &b.attention {
             Attention::Spatial { branches, shifted } => {
                 let values = picture(qkv.clone().narrow(1, 2 * dim, dim), h, w);
-                let attended = self.windows(qkv, branches, *shifted, h, w, device);
+                let attended = self.windows(qkv, branches, *shifted, (h, w), masks, device);
                 let conv = b.mixing.convolution(values);
                 // The convolution's pooled features scale the attention per channel; the attention scales the
                 // convolution per pixel.
@@ -546,10 +613,12 @@ impl Dat {
         let mean = Tensor::<4>::from_data(TensorData::new(MEAN.to_vec(), [1, 3, 1, 1]), device);
         let features = self.first.forward(x - mean.clone());
         let mut t = self.before.forward(tokens(features.clone()));
+        // The shifted windows' masks depend only on the picture's size and the window: made once per picture.
+        let masks = Masks::default();
         for group in &self.groups {
             let input = t.clone();
             for block in &group.blocks {
-                t = self.block(block, t, h, w, device);
+                t = self.block(block, t, h, w, &masks, device);
             }
             t = input + tokens(group.conv.forward(picture(t, h, w)));
         }
@@ -573,5 +642,40 @@ impl Dat {
         let y = y.reshape([3, oh * ow]).permute([1, 0]).reshape([oh * ow * 3]);
         let values = y.into_data().try_to_vec::<f32>().ok()?;
         Some(values.into_iter().map(|v| v as u8).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tensor of `shape` from integer arithmetic, values in -1..1.
+    fn pattern<const D: usize>(shape: [usize; D], seed: usize, device: &Device) -> Tensor<D> {
+        let n = shape.iter().product::<usize>();
+        let v: Vec<f32> = (0..n).map(|i| ((i * 2_654_435_761 + seed * 40_503) % 2001) as f32 / 1000.0 - 1.0).collect();
+        Tensor::<D>::from_data(TensorData::new(v, shape), device)
+    }
+
+    #[test]
+    fn convolutions_as_matrix_products_give_burns_convolution() {
+        if !crate::runner::graphics_card_answers() {
+            eprintln!("skipped: no graphics card answered");
+            return;
+        }
+        let device = Device::default();
+        let (c, out, h, w) = (32, 24, 37, 29);
+        let x = pattern([1, c, h, w], 1, &device);
+        for (k, budget) in [(3, 64 << 20), (3, 9 * c * w * 5), (3, 1), (1, 64 << 20)] {
+            let weight = pattern([out, c, k, k], 2, &device);
+            let bias = pattern([out], 3, &device);
+            let conv = Conv { weight: weight.clone(), bias: bias.clone(), padding: k / 2, groups: 1, matrix: None };
+            let ours = conv.forward_as_products(x.clone(), &as_matrix(&weight), budget);
+            let burns = conv2d(x.clone(), weight, Some(bias), ConvOptions::new([1, 1], [k / 2, k / 2], [1, 1], 1));
+            assert_eq!(ours.dims(), burns.dims(), "{k}×{k}, strips of {budget} elements");
+            let diff = (ours - burns.clone()).abs().max().into_scalar::<f32>();
+            let size = burns.abs().max().into_scalar::<f32>();
+            // Sums of up to 288 products of values below 1, in f32, in another order.
+            assert!(diff <= size * 1e-5, "{k}×{k}, strips of {budget} elements: {diff} off, of {size}");
+        }
     }
 }

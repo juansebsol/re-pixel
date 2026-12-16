@@ -128,6 +128,36 @@ bf16), and takes turns with the VAE on the card: it waits in the PC's memory whi
 - Tested on this one card only. AMD and Intel cards with 8 GB should run it through the same Vulkan route; none has
   been tried.
 
+## Photo on Linux (2026-12-12, RTX 3090 24 GB)
+
+The Photo model (`4xBHI_dat2_real`, DAT, f32) on CachyOS, KDE on Wayland; NVIDIA RTX 3090 (driver 620.85.02); release
+build. One warm 256-px tile (the largest Photo takes), 1024 px out:
+
+| | Before | After |
+|---|---|---|
+| A tile | 1.49 s | 0.81 s |
+| Of which the convolutions that are not grouped | 0.74 s | 0.11 s |
+| The first tile of a run (autotune) | 9–16 s | 8–11 s |
+| Three 512-px pictures at 4× in one session, each | 27–29 s, 13–14 s, 18–19 s | 28 s, 10 s, 8 s (a run without slow tiles) |
+
+- **Burn's convolution kernels** (WGSL) took half of each tile: about 93 ms for each 3×3, 180-channel convolution of
+  a 256-px tile. On Linux, the convolutions that are not grouped and have at least 16 output channels now run as
+  matrix products, as Fine detail's VAE does: about 11 ms each. The depthwise convolutions and the last one (to RGB)
+  keep Burn's convolution.
+- **The shifted windows' masks** are made once per picture instead of once per block (18 times a tile).
+- **The picture is the same:** 92.6 dB from the old code's tile, at most 1/255 apart; 81 dB on whole 512-px pictures,
+  at most 3/255; and the ONNX check (`dat_matches_an_independent_onnx_runtime`, with the `4xRealWebPhoto_v4_dat2`
+  export) still finds at most 1/255.
+- **What is left:** the window and channel attention and the feed-forward parts, about 0.7 s a tile, mostly
+  rearranging memory. Tried and not kept: Burn's attention operation for the windows (0.87 s against 0.81 s), and
+  512-px tiles (3.95 s each, only about 10% faster per finished pixel, and 7.6 GB of the card).
+- **Slow tiles, before and after:** now and then a tile takes 2–9 s instead of 0.8 s, usually a few tiles into a
+  session, sometimes for several tiles in a row. During them the card is at full clock and power and only RePixel
+  computes on it; its memory does not grow, autotune finds nothing new, and waiting for the card after each group
+  does not help. It happens with the code before this change too (2.0 and 4.8 s on tiles 3 and 4 of one run). Not
+  understood yet.
+- **Windows and the Mac** keep Burn's convolution (`cfg(target_os = "linux")`).
+
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)
 
 The graphics card through Burn only; there is no processor route. Release build:
