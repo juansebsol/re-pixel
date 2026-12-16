@@ -100,6 +100,8 @@ pub struct GraphicsCard {
     pub name: String,
     /// Its PCI vendor and device ids, where its graphics route reports them.
     pub pci: Option<(u32, u32)>,
+    /// Its PCI address, `domain:bus:device.function` (`0000:01:00.0`), where its graphics route reports it (Vulkan).
+    pub address: Option<String>,
 }
 
 /// The graphics card Burn's work runs on here, or `None` where no card answers (no card, or only a software one).
@@ -112,7 +114,8 @@ pub fn graphics_card() -> Option<GraphicsCard> {
                 let vendor = identity.physical.as_ref()?.vendor.map(|v| v.id());
                 // cubecl names a wgpu card's measurements by its PCI ids; the vendor must agree with the one it reports.
                 let pci = pci_ids(&identity.fingerprint).filter(|(v, _)| vendor == Some(*v));
-                Some(GraphicsCard { name: identity.name, pci })
+                let address = identity.physical.as_ref()?.pci_address.map(|a| a.to_string());
+                Some(GraphicsCard { name: identity.name, pci, address })
             })
         })
         .flatten()

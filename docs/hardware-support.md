@@ -16,8 +16,10 @@ Fine detail is offered on Windows PCs with a graphics card with at least 8 GB of
 memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb)). On Linux (a preview since 0.3.0) the window has run
 from source on one desktop, KDE on Wayland ([issue 7](https://github.com/juansebsol/re-pixel/issues/7)), and the
 packages are installed and their CLI run on GitHub's Ubuntu and Fedora machines, x86_64 and aarch64, which have no
-graphics card ([progress](progress/2026-12-11-linux-packages.md)). No model has been measured there, and Fine detail is
-refused before anything is downloaded.
+graphics card ([progress](progress/2026-12-11-linux-packages.md)). Fine detail is offered on Linux PCs on the same
+terms as on Windows, the card's memory read from sysfs or `nvidia-smi`. It has been measured on one RTX 3090 (24 GB)
+([below](#fine-detail-on-linux-2026-12-12-rtx-3090-24-gb)), and ran out of memory while another program held most of
+the card ([progress](progress/2026-12-12-fine-detail-on-linux.md)). No other model has been measured there.
 
 RePixel keeps two questions apart: what draws the window (the framework's wgpu renderer) and what runs a model
 (a Craft AI engine). A GPU that wgpu can draw on is not proof that an engine can run a given network on it. On
@@ -30,7 +32,7 @@ Desired targets:
 | Platform | Inference goal | Upstream engine facts (2026-11-24) |
 |---|---|---|
 | macOS Apple Silicon | Metal | **verified**: Burn on wgpu with Metal shaders (preferred); Candle Metal with the CPU (fallback) |
-| Windows / Linux NVIDIA | CUDA or wgpu | Windows, one RTX 3070 (2026-12-09): Photo, Web photo, Text, Compression repair, Faces and Fine detail ran through Burn on Vulkan (Fine detail measured below, the others not benchmarked); General and Art run on the processor there. Linux: no model run on a graphics card yet. No CUDA build in any Craft engine |
+| Windows / Linux NVIDIA | CUDA or wgpu | Windows, one RTX 3070 (2026-12-09): Photo, Web photo, Text, Compression repair, Faces and Fine detail ran through Burn on Vulkan (Fine detail measured below, the others not benchmarked); General and Art run on the processor there. Linux, one RTX 3090 (2026-12-12): Photo and Fine detail ran through Burn on Vulkan (Fine detail measured below). No CUDA build in any Craft engine |
 | Windows / Linux AMD, Intel | wgpu | RePixel's Burn route builds for wgpu (Vulkan/DX12) but has not run there |
 | Any | CPU baseline | Candle CPU (RePixel's runner, alone when there is no GPU; verified on macOS only); rten (SIMD), Burn ndarray |
 | FreeBSD | CPU | not built |
@@ -127,6 +129,41 @@ bf16), and takes turns with the VAE on the card: it waits in the PC's memory whi
   10–12 GB while it runs; what it uses of the PC's memory is the working set above.
 - Tested on this one card only. AMD and Intel cards with 8 GB should run it through the same Vulkan route; none has
   been tried.
+
+## Fine detail on Linux (2026-12-12, RTX 3090 24 GB)
+
+CachyOS (Linux 7.3), KDE on Wayland; NVIDIA RTX 3090 with 24 GB of its own memory (driver 620.85.02), 128 GB of
+memory; release build (`cargo build --release -p repixel-cli`). The same route as on Windows: the 8-bit transformer on
+Burn over Vulkan (WGSL), taking turns with the VAE on the card. Nothing else used the card but the desktop, about
+1.8 GB of it.
+
+`repixel-cli upscale --model fine-detail --scale 4 --crop 277,544,512,512 samples/sample-compressed.jpg`: the middle
+512-px crop of the sample at 4×, to 2048 × 2048. Times are when the CLI reported each tile finished; card memory is
+`nvidia-smi` sampled every 0.5 s from before the run began, in GB of 1024³ bytes as `nvidia-smi` and the RTX 3070's
+figures count them.
+
+| | CLI, 4× on a 512-px crop of the sample |
+|---|---|
+| Tiles | 10, all finished (the CLI's estimate before the run said 9) |
+| First tile (the model loaded and its kernels chosen) | 97 s |
+| Each further tile | 56–58 s |
+| The whole run | 611 s (10.2 minutes); the CLI estimated about 8 minutes from the RTX 3070's figures |
+| The process's card memory, first tile | 8.1 GB at peak |
+| The same, every further tile | at most 6.5 GB |
+| The whole card (`nvidia-smi`), peak | 9.9 of 24 GB |
+| The PC's memory in use (the whole system, `free`) | rose by at most 5.9 GB |
+
+- **The result** was clean: sharp hair, skin and jewellery, and no seams between tiles.
+- **The first tile needed more of the card than on the RTX 3070** (8.1 GB against 7.1 GB), so an 8 GB card's limit
+  may not hold on Linux. It is not known whether that is because NVIDIA's Linux driver cannot borrow the PC's memory
+  as Windows' can, or because the memory pool grows to what the card has. No 8 GB card has been tried on Linux.
+- **Each further tile was slower than on the RTX 3070** (about 57 s against 46–48 s), although the RTX 3090 is the
+  faster card. Not looked into; the two runs differ in system, driver and Vulkan stack.
+- **A card shared with another program runs out of memory.** With a language model server holding 14.5 GB of the card,
+  both the app and the CLI failed with `wgpu error: Out of Memory`. Since then a run on Linux first checks that
+  8.1 GB of the card is free, counting what RePixel already holds, and otherwise stops before its first tile and says
+  how much is free ([progress](progress/2026-12-12-fine-detail-free-card-memory.md)).
+- **Installing** from the app's window downloaded, converted and installed the model; it was not timed.
 
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)
 

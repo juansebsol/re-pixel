@@ -33,6 +33,8 @@ struct Fake {
     scale: u32,
     max_pixels: u64,
     ready: Result<String, String>,
+    /// What [`TileRunner::before_run`] answers.
+    room: Result<(), String>,
     fail_at: Option<u32>,
     started: AtomicU32,
     /// Polls before a tile reports done.
@@ -54,6 +56,7 @@ impl Fake {
             scale,
             max_pixels: max_edge * max_edge,
             ready: Ok("Stand-in".into()),
+            room: Ok(()),
             fail_at: None,
             started: AtomicU32::new(0),
             polls: 0,
@@ -92,6 +95,10 @@ impl RunningTile for FakeTile {
 impl TileRunner for Fake {
     fn ready(&self) -> Result<String, String> {
         self.ready.clone()
+    }
+
+    fn before_run(&self) -> Result<(), String> {
+        self.room.clone()
     }
 
     fn context(&self) -> u32 {
@@ -205,6 +212,18 @@ fn an_unready_model_and_a_failing_one_are_reported() {
     assert_eq!(unready.started.load(Ordering::SeqCst), 0);
     let failing = Fake { fail_at: Some(0), ..Fake::new(1, 4, 64) };
     assert!(matches!(run(&failing, 8, 8, &px, ScaleRequest::default()), Err(EnhanceError::Model(_))));
+}
+
+#[test]
+fn a_run_without_room_now_stops_before_its_first_tile_and_says_why() {
+    let px = rgba(70, 45, |_, _| 255);
+    let short = Fake { room: Err("Not enough of the card is free.".into()), ..Fake::new(2, 4, 20) };
+    let mut reported = false;
+    let picture = Picture { dimensions: Dimensions::new(70, 45).unwrap(), rgba: &px };
+    let result = upscale(&short, picture, ScaleRequest::Factor { factor: 4.0 }, SourceDetail::Full, &AtomicBool::new(false), &mut |_, _| reported = true);
+    assert_eq!(result, Err(EnhanceError::NotReady("Not enough of the card is free.".into())));
+    assert_eq!(short.started.load(Ordering::SeqCst), 0, "no tile started");
+    assert!(!reported, "no progress was reported for a run that never began");
 }
 
 #[test]
