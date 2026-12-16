@@ -527,7 +527,7 @@ fn zz_diagnose_taking_turns_on_this_machine() {
             line += &format!(" {};", compare(&stays.upscale_rgb(&scene(s), s, l).unwrap(), &reference[i]));
         }
         line += " ]";
-        for variant in 0..4u8 {
+        for variant in 0..5u8 {
             DIAG_TURNS_VARIANT.store(variant, Ordering::Relaxed);
             line += &format!(" variant {variant} [");
             for (i, &(s, l)) in tiles.iter().enumerate() {

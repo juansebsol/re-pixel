@@ -304,6 +304,7 @@ impl HostTransformer {
                 row,
                 stop,
                 progress,
+                self.blocks.len(),
                 self.blocks.iter().map(|b| {
                     let _ = device.sync();
                     device.memory_cleanup();
@@ -312,7 +313,7 @@ impl HostTransformer {
             ),
             2 => {
                 let all: Vec<Block> = self.blocks.iter().map(uploaded).collect();
-                network.velocity_through(latent, row, stop, progress, all.iter())
+                network.velocity_through(latent, row, stop, progress, all.len(), all.iter())
             }
             3 => {
                 let kept = std::cell::RefCell::new(Vec::new());
@@ -321,9 +322,17 @@ impl HostTransformer {
                     kept.borrow_mut().push(block.clone());
                     block
                 });
-                network.velocity_through(latent, row, stop, progress, blocks)
+                network.velocity_through(latent, row, stop, progress, self.blocks.len(), blocks)
             }
-            _ => network.velocity_through(latent, row, stop, progress, self.blocks.iter().map(uploaded)),
+            4 => network.velocity_through(latent, row, stop, progress, self.blocks.len(), self.blocks.iter().map(uploaded)),
+            _ => {
+                // The first block goes to the card before the step queues anything, and each later one once the block
+                // before it has finished: no upload falls inside a stretch of the step's queued work, which Burn fuses
+                // as a whole, so each stretch is fused as when the network stays on the card.
+                let mut rest = self.blocks.iter();
+                let first = rest.next().map(uploaded);
+                network.velocity_through(latent, row, stop, progress, self.blocks.len(), first.into_iter().chain(rest.map(uploaded)))
+            }
         }
     }
 
@@ -509,7 +518,7 @@ impl BurnTransformer {
     /// The velocity for a scaled latent `[16 × L × L]` (channel-major) at table row `row`, as `[16 × L × L]`.
     /// `stop` is asked between blocks; `progress` hears each finished block.
     pub(crate) fn velocity(&self, latent: &[f32], row: usize, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Result<Vec<f32>, Fault> {
-        self.velocity_through(latent, row, stop, progress, self.blocks.iter())
+        self.velocity_through(latent, row, stop, progress, self.blocks.len(), self.blocks.iter())
     }
 
     /// [`BurnTransformer::velocity`] through `blocks`, taken one at a time: this network's own, or blocks that reach
@@ -521,7 +530,8 @@ impl BurnTransformer {
         row: usize,
         stop: &dyn Fn() -> bool,
         progress: &dyn Fn(usize, usize),
-        blocks: impl ExactSizeIterator<Item = B>,
+        count: usize,
+        blocks: impl Iterator<Item = B>,
     ) -> Result<Vec<f32>, Fault> {
         let (l, g, c) = (self.latent, self.latent / 2, LATENT_CHANNELS);
         if latent.len() != c * l * l || row >= self.timesteps {
@@ -537,7 +547,6 @@ impl BurnTransformer {
         let x = Tensor::<2>::from_data(TensorData::new(patches, [g * g, 4 * c]), &self.device).cast(self.activations);
         let mut x = self.embed.forward(x);
         let sync = |what: &str| self.device.sync().map_err(|e| Fault::Failed(format!("{what}: {e:?}")));
-        let count = blocks.len();
         for (i, b) in blocks.enumerate() {
             if stop() {
                 return Err(Fault::Cancelled);
