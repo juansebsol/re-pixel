@@ -499,3 +499,45 @@ fn the_real_model_matches_the_publishers_pipeline() {
         }
     }
 }
+
+/// DIAGNOSTIC BRANCH ONLY, never merged: which way of sending the blocks draws the same tiles as staying on the card,
+/// run after run, on this machine. Fails on purpose so that its report shows in the log.
+#[test]
+fn zz_diagnose_taking_turns_on_this_machine() {
+    use repixel_upscale_diffusion::DIAG_TURNS_VARIANT;
+    use std::sync::atomic::Ordering;
+    if !gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let weights = synthetic(dir.path());
+    let stays = LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::Off).unwrap();
+    let turns = LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::On).unwrap();
+    let tiles = [(16u32, 4u32), (32, 8), (16, 4)];
+    let compare = |a: &[u8], b: &[u8]| {
+        let n = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        let max = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+        if n == 0 { "same".to_owned() } else { format!("{n}/{} off, max {max}", a.len()) }
+    };
+    let reference: Vec<Vec<u8>> = tiles.iter().map(|&(s, l)| stays.upscale_rgb(&scene(s), s, l).unwrap()).collect();
+    let mut report = format!("card {:?}; bf16 {}\n", graphics_card().map(|c| c.name), turns.computes_in_bf16());
+    for round in 0..3 {
+        let mut line = format!("round {round}: stays again [");
+        for (i, &(s, l)) in tiles.iter().enumerate() {
+            line += &format!(" {};", compare(&stays.upscale_rgb(&scene(s), s, l).unwrap(), &reference[i]));
+        }
+        line += " ]";
+        for variant in 0..4u8 {
+            DIAG_TURNS_VARIANT.store(variant, Ordering::Relaxed);
+            line += &format!(" variant {variant} [");
+            for (i, &(s, l)) in tiles.iter().enumerate() {
+                line += &format!(" {};", compare(&turns.upscale_rgb(&scene(s), s, l).unwrap(), &reference[i]));
+            }
+            line += " ]";
+        }
+        DIAG_TURNS_VARIANT.store(0, Ordering::Relaxed);
+        report += &line;
+        report.push('\n');
+    }
+    panic!("DIAGNOSIS\n{report}");
+}

@@ -27,6 +27,13 @@
 // No panic path in production code: malformed input reports an error (Craft house rules).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// DIAGNOSTIC BRANCH ONLY, never merged: how taking turns sends the transformer's blocks to the card. 0: block by
+/// block, as on fine-detail-4gb; 1: the same, with the pools cleaned before each block so it lands in fresh memory;
+/// 2: every block uploaded first, then the step (the 0.2.1 way); 3: block by block, every block kept until the step
+/// ends, so no block's memory is reused within it.
+#[doc(hidden)]
+pub static DIAG_TURNS_VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 mod config;
 mod quantize;
 mod resize;

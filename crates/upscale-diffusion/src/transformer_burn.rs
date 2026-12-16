@@ -293,12 +293,38 @@ impl HostTransformer {
     ) -> Result<Vec<f32>, Fault> {
         let activations = activations(device);
         let network = self.assemble(Vec::new(), device, activations);
-        let blocks = self.blocks.iter().map(|b| {
+        let uploaded = |b: &HostBlock| {
             let block = b.upload(device, activations);
             let _ = device.sync();
             block
-        });
-        network.velocity_through(latent, row, stop, progress, blocks)
+        };
+        match crate::DIAG_TURNS_VARIANT.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => network.velocity_through(
+                latent,
+                row,
+                stop,
+                progress,
+                self.blocks.iter().map(|b| {
+                    let _ = device.sync();
+                    device.memory_cleanup();
+                    uploaded(b)
+                }),
+            ),
+            2 => {
+                let all: Vec<Block> = self.blocks.iter().map(uploaded).collect();
+                network.velocity_through(latent, row, stop, progress, all.iter())
+            }
+            3 => {
+                let kept = std::cell::RefCell::new(Vec::new());
+                let blocks = self.blocks.iter().map(|b| {
+                    let block = std::rc::Rc::new(uploaded(b));
+                    kept.borrow_mut().push(block.clone());
+                    block
+                });
+                network.velocity_through(latent, row, stop, progress, blocks)
+            }
+            _ => network.velocity_through(latent, row, stop, progress, self.blocks.iter().map(uploaded)),
+        }
     }
 
     /// The network on `device` with `blocks` already there.
