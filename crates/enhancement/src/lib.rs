@@ -18,9 +18,9 @@
 //! depends on the whole tile (a normalisation) cannot be tiled exactly; its tiles are blended
 //! ([`TileRunner::blends`]), and a picture that fits in one tile runs whole. A model that takes one tile size and
 //! draws detail of its own (a diffusion model) runs on fixed windows that overlap by a quarter
-//! ([`TileRunner::windows`]): a picture smaller than a window is padded by repeating its edge and cropped after, and
-//! the windows are blended by a Hann window kept at full weight on the picture's border, so a picture that fits one
-//! window gives the same result tiled and whole.
+//! ([`TileRunner::windows`]): a picture smaller than a window is padded past its edge (a narrow mirrored band, then
+//! repeated) and cropped after, and the windows are blended by a Hann window kept at full weight on the picture's
+//! border, so a picture that fits one window gives the same result tiled and whole.
 
 #![forbid(unsafe_code)]
 // No panic path in production code: malformed input reports an error (Craft house rules).
@@ -80,8 +80,8 @@ pub trait TileRunner: Send + Sync {
     }
     /// Fixed square windows, for a model that takes only one tile size: the window's side and the step between
     /// windows, in input pixels. Its tiles are then blended by a Hann window, and a picture smaller than a window is
-    /// padded by repeating its edge and cropped after. `None` (the default) tiles by [`TileRunner::context`] and
-    /// [`TileRunner::max_tile_pixels`].
+    /// padded past its edge (a narrow mirrored band, then repeated) and cropped after. `None` (the default) tiles by
+    /// [`TileRunner::context`] and [`TileRunner::max_tile_pixels`].
     fn windows(&self) -> Option<Windows> {
         None
     }

@@ -28,6 +28,31 @@ fn box_model(rgb: &[u8], w: u32, h: u32, radius: i64, scale: u32) -> Vec<u8> {
     out
 }
 
+/// A stand-in for a model that draws detail of its own (Fine detail): each pixel becomes a `scale × scale` block of
+/// pixels that differ from one another, except a pixel equal to a neighbour in its row or column. That one it takes
+/// for part of a streak and repeats across its block as it is, as the real model continues a run of equal pixels. No
+/// two neighbours in [`rgba`]'s pictures are equal, so a flat block in a result is a streak the pipeline made.
+fn drawing_model(rgb: &[u8], w: u32, h: u32, scale: u32) -> Vec<u8> {
+    let pixel = |x: u32, y: u32| {
+        let i = ((y * w + x) * 3) as usize;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    let mut out = Vec::with_capacity((w * scale * h * scale * 3) as usize);
+    for oy in 0..h * scale {
+        for ox in 0..w * scale {
+            let (x, y) = (ox / scale, oy / scale);
+            let p = pixel(x, y);
+            let streak = (x > 0 && pixel(x - 1, y) == p)
+                || (x + 1 < w && pixel(x + 1, y) == p)
+                || (y > 0 && pixel(x, y - 1) == p)
+                || (y + 1 < h && pixel(x, y + 1) == p);
+            let detail = if streak { 0 } else { (ox % scale + oy % scale * scale) as u8 };
+            out.extend(p.map(|v| v.wrapping_add(detail)));
+        }
+    }
+    out
+}
+
 struct Fake {
     radius: u32,
     scale: u32,
@@ -47,6 +72,8 @@ struct Fake {
     several: Option<u32>,
     /// A model that draws detail of its own, which takes a measured picture as it is.
     generative: bool,
+    /// Runs [`drawing_model`] instead of [`box_model`].
+    draws: bool,
 }
 
 impl Fake {
@@ -64,6 +91,7 @@ impl Fake {
             windows: None,
             several: None,
             generative: false,
+            draws: false,
         }
     }
 }
@@ -133,7 +161,7 @@ impl TileRunner for Fake {
         let n = self.started.fetch_add(1, Ordering::SeqCst);
         self.sizes.lock().unwrap().push((w, h));
         let scale = self.several.map_or(self.scale, |side| side / w.max(1));
-        let out = box_model(&rgb, w, h, i64::from(self.radius), scale);
+        let out = if self.draws { drawing_model(&rgb, w, h, scale) } else { box_model(&rgb, w, h, i64::from(self.radius), scale) };
         Ok(Box::new(FakeTile { out: Some((out, w * scale, h * scale)), polls: self.polls, failed: self.fail_at == Some(n) }))
     }
 }
@@ -292,18 +320,35 @@ fn a_picture_smaller_than_a_window_is_padded_runs_once_and_comes_back_at_its_siz
     assert_eq!(out.tiles, 1);
     assert_eq!(*fake.sizes.lock().unwrap(), vec![(24, 24)]);
     assert_eq!((out.dimensions.width(), out.dimensions.height()), (40, 18));
-    let rgb = rgb_of(&px);
-    let mut padded = Vec::new();
-    for y in 0..24usize {
-        let row = &rgb[y.min(8) * 60..y.min(8) * 60 + 60];
-        padded.extend_from_slice(row);
-        for _ in 20..24 {
-            padded.extend_from_slice(&row[57..60]);
-        }
-    }
+    let (padded, _, _) = repixel_tiling::pad_edges(&rgb_of(&px), 20, 9, 3, 24, 24).unwrap();
     let whole = box_model(&padded, 24, 24, 2, 2);
     let cropped: Vec<u8> = (0..18).flat_map(|y| whole[y * 48 * 3..(y * 48 + 40) * 3].to_vec()).collect();
     assert_eq!(rgb_of(&out.rgba), cropped);
+}
+
+#[test]
+fn a_picture_smaller_than_a_window_is_drawn_up_to_its_right_and_bottom_edges() {
+    // Fine detail's shape: scales 1, 2 and 4, with 24-px windows at 4×, wider and taller than the picture, so every
+    // pass is padded. Shrunk to ½ or ⅓ first, it runs twice, and the second pass enlarges what the first made.
+    let (w, h) = (18, 13);
+    let px = rgba(w, h, |_, _| 255);
+    for (detail, passes) in [(SourceDetail::Full, 1), (SourceDetail::Shrink { factor: 2 }, 2), (SourceDetail::Shrink { factor: 3 }, 2)] {
+        let fake = Fake { several: Some(96), draws: true, ..Fake::new(0, 4, 96) };
+        let picture = Picture { dimensions: Dimensions::new(w, h).unwrap(), rgba: &px };
+        let out = upscale(&fake, picture, ScaleRequest::Factor { factor: 4.0 }, detail, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        assert_eq!(out.passes, passes, "{detail:?}");
+        let ow = out.dimensions.width();
+        assert_eq!((ow, out.dimensions.height()), (4 * w, 4 * h), "{detail:?}");
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * ow + x) * 4) as usize;
+            &out.rgba[i..i + 3]
+        };
+        // A 4 × 4 block with nothing drawn in it: one pixel repeated.
+        let flat = |bx: u32, by: u32| (0..16).all(|i| pixel(bx * 4 + i % 4, by * 4 + i / 4) == pixel(bx * 4, by * 4));
+        let right: Vec<u32> = (0..h).filter(|&by| flat(w - 1, by)).collect();
+        let bottom: Vec<u32> = (0..w).filter(|&bx| flat(bx, h - 1)).collect();
+        assert!(right.is_empty() && bottom.is_empty(), "{detail:?}: flat on the right edge in rows {right:?}, on the bottom edge in columns {bottom:?}");
+    }
 }
 
 #[test]
