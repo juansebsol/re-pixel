@@ -9,8 +9,8 @@
 //! Two kinds of model cannot be tiled exactly. One normalises over its whole tile; its tiles are blended across their
 //! context with a linear fade ([`Blend::add`]). The other takes only one tile size and draws detail of its own (a
 //! diffusion model): it runs on fixed square windows that overlap by a quarter ([`plan_windows`]), a picture smaller
-//! than a window is padded by repeating its edge ([`pad_edges`]) and cropped after, and the windows are blended by a
-//! Hann window kept at full weight on the picture's border ([`Blend::add_hann`]).
+//! than a window is padded past its edge, a narrow band mirrored and then repeated ([`pad_edges`]), and cropped after,
+//! and the windows are blended by a Hann window kept at full weight on the picture's border ([`Blend::add_hann`]).
 //!
 //! The crate knows nothing about models or pixel formats beyond interleaved 8-bit channels: a runner supplies the
 //! tile size, the context and the scale, and runs each tile.
@@ -196,9 +196,17 @@ pub fn plan_windows(width: u32, height: u32, windows: Windows) -> Result<Vec<Til
     Ok(tiles)
 }
 
-/// `src` (`width × height`, `channels` bytes per pixel) grown to at least `min_width × min_height` by repeating its
-/// last column to the right and its last row downward. Returns the pixels and their size; a picture already that
-/// large comes back as it is.
+/// How many pixels [`pad_edges`] mirrors past a picture's last column and row before it repeats one. Measured with a
+/// diffusion model on 128-px pictures at 1×, 2× and 4×, and at 4× shrunk to ½ first: 4 left no flat edge, 8 and more
+/// drew the mirrored band as strands and seams, and mirroring the whole window redrew the whole picture.
+const MIRRORED: u32 = 4;
+
+/// `src` (`width × height`, `channels` bytes per pixel) grown to at least `min_width × min_height` to the right and
+/// downward: past its last column and row, [`MIRRORED`] pixels mirror the picture without repeating them, and the last
+/// of those is repeated after (`a b c d e f` goes on `e d c b b b …`). A model that draws detail of its own continues a
+/// run of equal pixels as a flat streak; repeating the picture's own last pixel made it part of that run. A picture
+/// narrower than the band mirrors what it has, and one pixel wide or tall repeats that pixel. Returns the pixels and
+/// their size; a picture already that large comes back as it is.
 pub fn pad_edges(src: &[u8], width: u32, height: u32, channels: usize, min_width: u32, min_height: u32) -> Result<(Vec<u8>, u32, u32), TileError> {
     let expected = buffer_len(width, height, channels)?;
     if src.len() != expected {
@@ -211,15 +219,25 @@ pub fn pad_edges(src: &[u8], width: u32, height: u32, channels: usize, min_width
     let mut out = Vec::with_capacity(buffer_len(pw, ph, channels)?);
     let row = width as usize * channels;
     for y in 0..ph {
-        let start = y.min(height - 1) as usize * row;
+        let start = padded_from(y, height) as usize * row;
         let line = src.get(start..start + row).ok_or(TileError::TooLarge)?;
         out.extend_from_slice(line);
-        let last = line.get(row - channels..).ok_or(TileError::TooLarge)?;
-        for _ in width..pw {
-            out.extend_from_slice(last);
+        for x in width..pw {
+            let at = padded_from(x, width) as usize * channels;
+            out.extend_from_slice(line.get(at..at + channels).ok_or(TileError::TooLarge)?);
         }
     }
     Ok((out, pw, ph))
+}
+
+/// Where position `i` of an axis of `len` pixels padded by [`pad_edges`] comes from: itself inside the axis; past its
+/// end, mirrored for up to [`MIRRORED`] pixels (never past the first), then the last of those.
+fn padded_from(i: u32, len: u32) -> u32 {
+    let last = len.saturating_sub(1);
+    if i <= last {
+        return i;
+    }
+    last - (i - last).min(MIRRORED).min(last)
 }
 
 /// The pixels of `rect` from an interleaved `width`-wide picture with `channels` bytes per pixel.
@@ -514,17 +532,30 @@ mod tests {
     }
 
     #[test]
-    fn padding_repeats_the_last_column_and_row() {
-        let src = picture(3, 2);
-        let (padded, pw, ph) = pad_edges(&src, 3, 2, 1, 5, 4).unwrap();
-        assert_eq!((pw, ph), (5, 4));
-        assert_eq!(extract(&padded, 5, 4, 1, Rect { x: 0, y: 0, w: 3, h: 2 }).unwrap(), src, "the picture is kept");
-        for y in 0..4 {
-            let last = padded[(y.min(1) * 5 + 2) as usize];
-            assert!((3..5).all(|x| padded[(y * 5 + x) as usize] == last), "row {y} repeats its last pixel");
+    fn padding_mirrors_a_band_past_the_edge_and_repeats_beyond_it() {
+        // Every pixel different: 7 × 6 padded to 20 × 16, so the band and the repeat after it both show.
+        let (w, h, pw, ph) = (7u32, 6u32, 20u32, 16u32);
+        let src: Vec<u8> = (0..w * h).map(|i| i as u8).collect();
+        let (padded, gw, gh) = pad_edges(&src, w, h, 1, pw, ph).unwrap();
+        assert_eq!((gw, gh), (pw, ph));
+        assert_eq!(extract(&padded, pw, ph, 1, Rect { x: 0, y: 0, w, h }).unwrap(), src, "the picture is kept");
+        let at = |x: u32, y: u32| padded[(y * pw + x) as usize];
+        let band = MIRRORED;
+        for y in 0..ph {
+            assert!((1..=band).all(|d| at(w - 1 + d, y) == at(w - 1 - d, y)), "row {y}: the band mirrors the picture");
+            assert!((w + band..pw).all(|x| at(x, y) == at(w - 1 + band, y)), "row {y}: past the band, one pixel repeats");
+            assert_ne!(at(w, y), at(w - 1, y), "row {y}: the picture's last pixel is not repeated");
         }
-        assert_eq!(padded[15..20], padded[5..10], "the last row repeats downward");
-        assert_eq!(pad_edges(&src, 3, 2, 1, 2, 2).unwrap().0, src, "a picture already large enough is left as it is");
+        for x in 0..pw {
+            assert!((1..=band).all(|d| at(x, h - 1 + d) == at(x, h - 1 - d)), "column {x}: the band mirrors the picture");
+            assert!((h + band..ph).all(|y| at(x, y) == at(x, h - 1 + band)), "column {x}: past the band, one pixel repeats");
+            assert_ne!(at(x, h), at(x, h - 1), "column {x}: the picture's last pixel is not repeated");
+        }
+        // Narrower than the band, a picture mirrors what it has; one pixel wide or tall, there is nothing to mirror.
+        assert_eq!(pad_edges(&[7, 8, 9], 3, 1, 1, 7, 1).unwrap().0, [7, 8, 9, 8, 7, 7, 7], "3 × 1");
+        assert_eq!(pad_edges(&[7], 1, 1, 1, 3, 2).unwrap().0, [7; 6], "1 × 1");
+        assert_eq!(pad_edges(&[7, 8, 9], 1, 3, 1, 2, 3).unwrap().0, [7, 7, 8, 8, 9, 9], "1 × 3");
+        assert_eq!(pad_edges(&src, w, h, 1, 2, 2).unwrap().0, src, "a picture already large enough is left as it is");
     }
 
     proptest! {

@@ -29,7 +29,8 @@ revision `44f95143faaac940723baba66e82ad01e8f0cba7`:
 - **Strength**: a creativity level from 0 to 8 picks `t` within a calibrated range for each scale. The defaults are
   0.05 at ×1, 0.15 at ×2 and 0.244 at ×4. Lower levels keep fine text and existing detail.
 - **Tiles**: 1024-px output tiles with 25% overlap, blended by Hann windows that do not fade at the picture's
-  border. Inputs smaller than a tile are padded by repeating their edge, then cropped.
+  border. The publisher's pipeline pads inputs smaller than a tile by repeating their edge, then crops them; RePixel
+  mirrors 4 pixels past the edge before repeating (#33).
 - **Files**:
   - `transformer/diffusion_pytorch_model.safetensors`: 7 929 931 224 bytes, SHA-256 `ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af`.
   - `vae/diffusion_pytorch_model.safetensors`: 167 666 902 bytes, SHA-256 `f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3`.
@@ -211,7 +212,9 @@ Built on 2026-12-06, for any model that takes one tile size:
 - **`repixel-tiling`:**
   - `Windows` and `plan_windows` place windows as the publisher's pipeline does: a quarter overlap, the first at 0,
     and one more flush with the end when the steps fall short.
-  - `pad_edges` repeats the last column and row of a picture smaller than a window.
+  - `pad_edges` repeats the last column and row of a picture smaller than a window. Since 2026-12-20 it mirrors 4
+    pixels past them first, so the picture's own last pixel is not part of the repeated run, which the model drew as a
+    flat streak (#33).
   - `Blend::add_hann` weights each window by a Hann window kept at full weight on the half of each side that lies on
     the picture's border.
 - **`repixel-enhancement`:** a `TileRunner` that answers `windows()` is tiled this way.
@@ -361,8 +364,8 @@ window before the download):
   linear fade.
 - Tiles are 1024 output pixels with a stride of 768. Each tile's input is enlarged by bicubic (PyTorch's, A = −0.75)
   before encoding; that is the model's contract, not a choice.
-- Pictures smaller than a tile are padded by repeating their edge and cropped after. Real-detail detection,
-  resampling to the size asked for, and alpha work as they do today.
+- Pictures smaller than a tile are padded by repeating their edge, after 4 mirrored pixels, and cropped after.
+  Real-detail detection, resampling to the size asked for, and alpha work as they do today.
 
 ### Engine, command line and automation
 
