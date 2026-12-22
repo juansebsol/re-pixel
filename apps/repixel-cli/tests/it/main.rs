@@ -167,6 +167,22 @@ fn a_batch_enhances_and_saves_every_image() {
 
 /// The models folder is chosen from the command line, kept in the shared store for the next run (and every Craft app),
 /// and set back to the default.
+/// A model that did not arrive is told with what to do and where each file is, to people and to scripts.
+#[test]
+fn a_model_that_cannot_be_installed_from_the_files_given_says_where_its_own_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = real_png(dir.path(), 4, 4);
+    let args = ["models", "install-files", "compression", wrong.to_str().unwrap()];
+    let (code, _, err) = cli(&args);
+    assert_eq!(code, 1);
+    assert!(err.contains("None of the chosen files") && err.contains("https://github.com/Phhofm/models/releases/download/"), "{err}");
+    let (_, out, _) = cli(&[&["--json"], &args[..]].concat());
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let problem = &v["jobs"][0]["problem"];
+    assert_eq!(problem["reason"], "wrong_file", "{v}");
+    assert!(problem["files"][0]["address"].as_str().is_some_and(|a| a.starts_with("https://")), "{v}");
+}
+
 #[test]
 fn the_models_folder_is_chosen_kept_for_the_next_run_and_set_back() {
     let store = tempfile::tempdir().unwrap();

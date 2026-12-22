@@ -192,6 +192,16 @@ pub enum Command {
         #[serde(default)]
         accept_unread_card: bool,
     },
+    /// Installs a model from files the person downloaded themselves, in the background and on the same terms as its
+    /// download. A failed download's `problem` lists the files it needs and their addresses; they are recognised by
+    /// content, whatever they are called, and copied.
+    #[serde(rename = "models.install_files")]
+    ModelsInstallFiles {
+        model: DownloadModel,
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        accept_terms: bool,
+    },
     /// Reports what downloading a model fetches and on what terms.
     #[serde(rename = "models.terms")]
     ModelsTerms { model: DownloadModel },
@@ -534,6 +544,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         needs_selection: false,
     },
     CommandInfo {
+        id: "models.install_files",
+        summary: "Install a model from files downloaded by hand, in the background, where RePixel cannot download it; the files are recognised by content, and the face model's terms must be accepted",
+        kind: CommandKind::Change,
+        args: Some(r#"{"model": "general", "paths": ["<file>"]}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
         id: "models.terms",
         summary: "Report what downloading a model fetches (files, sizes, sites) and on what terms",
         kind: CommandKind::Query,
@@ -620,6 +637,7 @@ impl Command {
             Command::ModelsStatus => "models.status",
             Command::ModelsInstall { .. } => "models.install",
             Command::ModelsDownload { .. } => "models.download",
+            Command::ModelsInstallFiles { .. } => "models.install_files",
             Command::ModelsTerms { .. } => "models.terms",
             Command::ModelsSetPhotoVersion { .. } => "models.set_photo_version",
             Command::ModelsFolder => "models.folder",
@@ -712,15 +730,13 @@ pub enum Outcome {
     Installed { which: UpscaleModel, model: String, bound: bool },
     /// The face model was installed; `bound` says whether the face tool now uses it.
     FacesInstalled { model: String, bound: bool },
-    /// What downloading a model fetches, and on what terms; for a large model, what installing it needs; for the models
-    /// whose download window says so, what the model is.
+    /// What a model is, what downloading it fetches, and on what terms; for a large model, what installing it needs.
     Terms {
         files: Vec<FileTerms>,
         bytes: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         needs: Option<Needs>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        facts: Option<ModelFacts>,
+        facts: ModelFacts,
     },
     /// Where models download and install to.
     ModelsFolder {
@@ -938,6 +954,7 @@ mod tests {
             Command::ModelsStatus,
             Command::ModelsInstall { path: PathBuf::from("/models/m.pth") },
             Command::ModelsDownload { model: DownloadModel::Faces, accept_terms: true, accept_unread_card: false },
+            Command::ModelsInstallFiles { model: DownloadModel::General, paths: vec![PathBuf::from("/downloads/m.pth")], accept_terms: false },
             Command::ModelsTerms { model: DownloadModel::Faces },
             Command::ModelsSetPhotoVersion { version: PhotoVersion::Faster },
             Command::ModelsFolder,

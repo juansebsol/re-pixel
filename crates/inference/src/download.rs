@@ -9,13 +9,14 @@ use crate::feature::{
     repair_feature, text_feature, upscale_feature, web_photo_feature,
 };
 use crate::room::Large;
-use crate::{Inference, InferenceError, WEIGHTS_FOLDER};
+use crate::{Inference, InferenceError, WEIGHTS_FOLDER, chosen, reach};
 use craft_ai_client::{ModelDownloadConfig, ModelDownloader, SetupPhase};
+use craft_ai_core::{AiError, ErrorKind};
 use craft_ai_features::ModelFile;
-use repixel_core::UpscaleModel;
+use repixel_core::{DownloadProblem, DownloadReason, UpscaleModel, WantedFile};
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 /// What RePixel can download from its publishers.
@@ -57,8 +58,8 @@ pub struct Download {
     pub files: Vec<Terms>,
     /// The bytes to fetch in all.
     pub bytes: u64,
-    /// What the model is, for the models whose download window says so.
-    pub facts: Option<crate::ModelFacts>,
+    /// What the model is.
+    pub facts: crate::ModelFacts,
 }
 
 impl Download {
@@ -80,6 +81,34 @@ pub struct Downloaded {
 /// The site a download address names.
 fn host(url: &str) -> String {
     url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or_default().to_owned()
+}
+
+/// `file` as a person gets it by hand: its publisher's name for it, its size and where it is.
+pub(crate) fn wanted(file: &ModelFile) -> WantedFile {
+    let address = file.source.url();
+    let name = address.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(&file.filename).to_owned();
+    WantedFile { file: name, bytes: file.size_bytes, site: host(&address), address }
+}
+
+/// Why `file` was not fetched, from the downloader's `error`: a cause the person can do something about, with the
+/// files still `missing`, or the error as it is (a full disk, a folder that cannot be written).
+fn unfetched(error: &AiError, file: &ModelFile, missing: Vec<WantedFile>) -> InferenceError {
+    let address = file.source.url();
+    let (reason, site) = match error.kind {
+        // The downloader does not say which obstacle it met; with none left, the transfer broke off.
+        ErrorKind::Network => reach::obstacle(&address, false).unwrap_or_else(|| (DownloadReason::Interrupted, host(&address))),
+        ErrorKind::Provider | ErrorKind::Auth | ErrorKind::RateLimited => (DownloadReason::NotServed, host(&address)),
+        _ => return InferenceError::Install(format!("{}: {error}", file.filename)),
+    };
+    InferenceError::Files(DownloadProblem { reason, site: Some(site), files: missing })
+}
+
+/// Where the files of an install come from.
+enum Supply<'a> {
+    /// Their publishers.
+    Publishers(ModelDownloader),
+    /// Files the person downloaded themselves.
+    Chosen(&'a [PathBuf]),
 }
 
 /// The files `what` downloads, from its tool's description.
@@ -189,7 +218,7 @@ fn sha256(path: &Path) -> Result<String, InferenceError> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
@@ -258,6 +287,32 @@ impl Inference {
     /// The folder is read once, here, and used to the end. Files already there and correct are not fetched again.
     /// `progress(done, total)` is in bytes over every file.
     pub fn download(&self, what: Downloadable, accepted: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<Downloaded, InferenceError> {
+        self.install_from(&Supply::Publishers(ModelDownloader::new(ModelDownloadConfig::default())), what, accepted, cancel, progress)
+    }
+
+    /// Installs `what` from files the person downloaded themselves, as [`Inference::download`] does from the
+    /// publishers, on the same terms and with the same checks. Each file is recognised by its size and SHA-256,
+    /// whatever it is called, and copied; the person's own stays where it is. Files already in the models folder are
+    /// not asked for again, and those found are kept there when others are still missing.
+    pub fn install_files(
+        &self,
+        what: Downloadable,
+        chosen: &[PathBuf],
+        accepted: bool,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Downloaded, InferenceError> {
+        self.install_from(&Supply::Chosen(chosen), what, accepted, cancel, progress)
+    }
+
+    fn install_from(
+        &self,
+        supply: &Supply<'_>,
+        what: Downloadable,
+        accepted: bool,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Downloaded, InferenceError> {
         let files = files(what)?;
         if files.iter().any(|f| f.licence.accept_required) && !accepted {
             return Err(InferenceError::Install("accept the model's terms before downloading it".to_owned()));
@@ -271,24 +326,39 @@ impl Inference {
         let converted = Inference::fine_detail_converted(what, &models);
         let skip = |file: &ModelFile| converted && file.filename == repixel_upscale_diffusion::TRANSFORMER_FILE;
         let total: u64 = files.iter().filter(|f| !skip(f)).map(|f| f.size_bytes).sum();
-        let downloader = ModelDownloader::new(ModelDownloadConfig::default());
         let mut before = 0u64;
         let mut first = None;
-        for file in &files {
+        let mut missing = Vec::new();
+        for (at, file) in files.iter().enumerate() {
             let folder = models.join(&file.folder);
             std::fs::create_dir_all(&folder).map_err(|e| InferenceError::Install(format!("the models folder could not be made: {}", e.kind())))?;
             let path = folder.join(&file.filename);
             if !skip(file) && check(&path, file).is_err() {
-                // A wrong file of the right size would be taken as it is; it goes first.
-                if path.is_file() {
-                    std::fs::remove_file(&path).map_err(|e| InferenceError::Install(format!("{} could not be replaced: {}", file.filename, e.kind())))?;
-                }
-                let mut report = |p: craft_ai_client::SetupProgress| {
-                    if p.phase == SetupPhase::Downloading {
-                        progress(before + p.done.min(file.size_bytes), total);
+                let mut report = |done: u64| progress(before + done.min(file.size_bytes), total);
+                match supply {
+                    Supply::Publishers(downloader) => {
+                        // A wrong file of the right size would be taken as it is; it goes first.
+                        if path.is_file() {
+                            std::fs::remove_file(&path)
+                                .map_err(|e| InferenceError::Install(format!("{} could not be replaced: {}", file.filename, e.kind())))?;
+                        }
+                        let mut report = |p: craft_ai_client::SetupProgress| {
+                            if p.phase == SetupPhase::Downloading {
+                                report(p.done);
+                            }
+                        };
+                        downloader.fetch(file, &folder, None, cancel, &mut report).map_err(|e| {
+                            let there = |f: &ModelFile| std::fs::metadata(models.join(&f.folder).join(&f.filename)).is_ok_and(|m| m.len() == f.size_bytes);
+                            unfetched(&e, file, files.iter().skip(at).filter(|f| !skip(f) && !there(f)).map(wanted).collect())
+                        })?;
                     }
-                };
-                downloader.fetch(file, &folder, None, cancel, &mut report).map_err(|e| InferenceError::Install(format!("{}: {e}", file.filename)))?;
+                    Supply::Chosen(chosen) => {
+                        if !chosen::bring(chosen, file, &path, cancel, &mut report)? {
+                            missing.push(file);
+                            continue;
+                        }
+                    }
+                }
                 check(&path, file)?;
             }
             if !skip(file) {
@@ -296,6 +366,11 @@ impl Inference {
             }
             progress(before, total);
             first.get_or_insert(path);
+        }
+        if let (Supply::Chosen(chosen), false) = (supply, missing.is_empty()) {
+            let found: Vec<&ModelFile> = files.iter().filter(|f| !missing.contains(f)).collect();
+            let reason = if chosen::has_one_of(chosen, &found) { DownloadReason::FileMissing } else { DownloadReason::WrongFile };
+            return Err(InferenceError::Files(DownloadProblem { reason, site: None, files: missing.into_iter().map(wanted).collect() }));
         }
         let first = first.ok_or_else(|| InferenceError::Setup("the download lists no files".to_owned()))?;
         match what {
@@ -324,5 +399,14 @@ mod tests {
             assert!(download.files.iter().all(|f| !f.host.is_empty() && !f.host.contains('/')), "{what:?} names only the site");
             assert_eq!(download.needs_acceptance(), what == Downloadable::Faces, "{what:?}");
         }
+    }
+
+    #[test]
+    fn only_a_failure_of_the_connection_or_the_site_names_the_files_to_get_by_hand() {
+        let general = files(Downloadable::Upscaler(UpscaleModel::General)).unwrap();
+        let told = |kind| unfetched(&AiError::new(kind, "why"), &general[0], general.iter().map(wanted).collect());
+        let InferenceError::Files(problem) = told(ErrorKind::Provider) else { panic!("the site's failure") };
+        assert_eq!((problem.reason, problem.site.as_deref(), problem.files.len()), (DownloadReason::NotServed, Some("github.com"), 2));
+        assert!(matches!(told(ErrorKind::Internal), InferenceError::Install(_)), "a full disk is not a download to do by hand");
     }
 }

@@ -428,6 +428,6 @@ Each step is one pull request.
    `creativity`.
 3. **Minimum memory.** Decided on 2026-12-06: **16 GB**.
 4. **Download confirmation.** Decided on 2026-12-06: **a confirm window**, showing the size, the free disk needed
-   and free, the memory needed and present, and the typical time; the other models keep decision 0007's one click.
+   and free, the memory needed and present, and the typical time.
 5. **The BF16 file.** Decided on 2026-12-06: **convert once on install, then delete it**. 4.2 GB is kept on disk
    instead of 7.9 GB; installing needs about 12 GB free for a moment. Memory use is the same either way.

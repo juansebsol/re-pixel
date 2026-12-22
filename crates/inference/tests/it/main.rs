@@ -375,3 +375,33 @@ fn the_fine_detail_model_installs_in_8_bits_and_only_its_own_original_goes() {
     // Installing again needs only the 8-bit file.
     assert!(inference.install_fine_detail(&own).is_ok());
 }
+
+/// Files chosen by hand install a model without the network: one that is not the model's is refused with the files it
+/// needs, and once one of two is found only the other is asked for.
+#[test]
+fn files_chosen_by_hand_are_checked_and_only_those_still_missing_are_asked_for() {
+    use repixel_core::DownloadReason;
+    let dir = tempfile::tempdir().unwrap();
+    let inference = Inference::with_store(dir.path().join("connections.json")).unwrap();
+    let general = Downloadable::Upscaler(UpscaleModel::General);
+    let install = |files: &[PathBuf]| inference.install_files(general, files, false, &AtomicBool::new(false), &mut |_, _| {});
+    let problem = |files: &[PathBuf]| match install(files) {
+        Err(repixel_inference::InferenceError::Files(problem)) => problem,
+        other => panic!("{other:?}"),
+    };
+    let other = dir.path().join("holiday.jpg");
+    std::fs::write(&other, b"not a model").unwrap();
+    let wrong = problem(&[other]);
+    assert_eq!((wrong.reason, wrong.files.len()), (DownloadReason::WrongFile, 2));
+
+    let (Some(pth), Some(weak)) = (checkpoint(), cached("realesr-general-wdn-x4v3-pth/realesr-general-wdn-x4v3.pth")) else { return };
+    let renamed = dir.path().join("download (3)");
+    std::fs::copy(&pth, &renamed).unwrap();
+    let one = problem(&[renamed]);
+    assert_eq!(one.reason, DownloadReason::FileMissing);
+    assert_eq!(one.files.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(), ["realesr-general-wdn-x4v3.pth"]);
+
+    install(&[weak]).unwrap();
+    assert!(matches!(inference.upscale_status(), UpscaleStatus::Ready { .. }));
+    assert!(inference.denoise_available(), "both files were taken");
+}

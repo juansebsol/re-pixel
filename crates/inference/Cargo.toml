@@ -15,6 +15,9 @@ craft = { workspace = true, features = ["image-codecs"] }
 craft-ai-client = { workspace = true }
 craft-ai-core = { workspace = true }
 craft-ai-features = { workspace = true }
+# The certificate check, proxy rule and address guard of the shared downloader, to find out why a download failed.
+craft-ai-http = { workspace = true }
+craft-ai-media = { workspace = true }
 craft-ai-native = { workspace = true }
 repixel-core = { workspace = true }
 repixel-upscale-burn = { workspace = true }
@@ -28,6 +31,9 @@ sysinfo = { version = "=0.39.6", default-features = false, features = ["system"]
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+# One request after a failed download, to say why it failed: the client and the address type the shared downloader uses.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+url = "2"
 
 # How much memory of its own a PC's graphics card has, as its display driver records it in the registry, for the
 # fine-detail model's check (MIT; the version craft-libs' craft-update already brings on Windows).
