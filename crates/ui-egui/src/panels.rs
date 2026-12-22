@@ -38,8 +38,8 @@ use craft::ui::table::Table;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::{Slider, SliderScale};
 use repixel_core::{
-    ComparisonMode, CropRatio, FaceRestore, ImageId, JobState, MAX_CREATIVITY, MAX_STRAIGHTEN, Orientation, Region, ScaleRequest, SourceDetail, Straighten,
-    UpscaleModel,
+    ComparisonMode, CropRatio, DustRemoval, FaceRestore, ImageId, JobState, MAX_CREATIVITY, MAX_STRAIGHTEN, Orientation, Region, ScaleRequest, SourceDetail,
+    Straighten, UpscaleModel,
 };
 use repixel_engine::{Availability, Command, DownloadModel, ImageEntry, JobEntry, JobKind, Outcome};
 use repixel_image_io::ColorHandling;
@@ -265,6 +265,23 @@ fn estimate_line(tr: &crate::tr::Tr, outcome: &Outcome) -> Option<String> {
         line.push_str(&format!(" {} {} {}", tr.t("and"), duration_text(tr, *setup_seconds), tr.t("to prepare the model")));
     }
     Some(line)
+}
+
+/// What removing dust and scratches takes, once the engine's estimate has it: "About 2 min · 6 tiles at about 20 s".
+fn dust_line(tr: &crate::tr::Tr, outcome: &Outcome) -> Option<String> {
+    let Outcome::Estimate { dust: Some(dust), .. } = outcome else { return None };
+    let count = if dust.tiles == 1 { tr.t("1 tile") } else { format!("{} {}", dust.tiles, tr.t("tiles")) };
+    Some(match dust.seconds_per_tile {
+        Some(tile) => format!(
+            "{} {} \u{b7} {count} {} {} ({})",
+            tr.t("About"),
+            duration_text(tr, tile * dust.tiles as f32),
+            tr.t("at about"),
+            duration_text(tr, tile),
+            tr.t("measured on this computer")
+        ),
+        None => format!("{count} \u{b7} {}", tr.t("the time left shows as it runs")),
+    })
 }
 
 /// The body under a drop target for files and folders: the main column (the viewport, the view bar under it and the
@@ -654,13 +671,10 @@ pub(crate) fn queue(ui: &mut Ui, app: &mut RePixelApp) {
         .iter()
         .map(|image| {
             let settings = image.settings;
-            let planned = tr.t(settings.model.label());
+            let planned = if settings.dust == DustRemoval::Only { tr.t("Dust and scratches only") } else { tr.t(settings.model.label()) };
             let faces_on = settings.faces.restore;
-            let target = image
-                .result
-                .as_ref()
-                .and_then(|r| repixel_core::Dimensions::new(r.width, r.height).ok())
-                .or_else(|| settings.scale.target_for(image.input()).ok());
+            let target =
+                image.result.as_ref().and_then(|r| repixel_core::Dimensions::new(r.width, r.height).ok()).or_else(|| settings.target_for(image.input()).ok());
             // How many times larger than what is enhanced: the crop, or the whole turned picture.
             let scale = target.map(|t| f64::from(t.width()) / f64::from(image.input().width().max(1)));
             QueueRow {
@@ -1146,6 +1160,7 @@ struct PanelEdits {
     sharpen: Option<u8>,
     denoise: Option<u8>,
     compression: Option<u8>,
+    dust: Option<DustRemoval>,
     creativity: Option<u8>,
     apply_to_all: bool,
     download: Option<DownloadModel>,
@@ -1250,7 +1265,7 @@ fn crop_settings(ui: &mut Ui, app: &mut RePixelApp, id: ImageId, picture: repixe
     let shape = app.viewport.crop_shape();
     let opened = app.viewport.crop_opened();
     let ratio = shape.ratio(picture);
-    let enlarged = app.engine().state().image(id).and_then(|i| i.settings.scale.target_for(i.input()).ok());
+    let enlarged = app.engine().state().image(id).and_then(|i| i.settings.target_for(i.input()).ok());
     let thumb = app.loader.as_ref().and_then(|l| l.thumb(id)).map(|t| (t.id(), t.size_vec2()));
     let mut drafts = std::mem::take(&mut app.drafts);
     drafts.sync_crop(Some(picture), crop);
@@ -1589,11 +1604,14 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let output = output_line(app);
     // A slow model's time, before it runs: asked of the engine, as the CLI asks it.
     let fine_detail = app.engine().state().current().model == UpscaleModel::FineDetail;
-    let estimate = if fine_detail && app.unavailable(&Command::EnhanceEstimate).is_none() {
-        app.engine_query(Command::EnhanceEstimate).ok().and_then(|o| estimate_line(&tr, &o))
+    let dust = app.engine().state().current().dust;
+    let estimated = if (fine_detail || dust != DustRemoval::Off) && app.unavailable(&Command::EnhanceEstimate).is_none() {
+        app.engine_query(Command::EnhanceEstimate).ok()
     } else {
         None
     };
+    let estimate = estimated.as_ref().and_then(|o| estimate_line(&tr, o));
+    let dust_estimate = estimated.as_ref().and_then(|o| dust_line(&tr, o));
     let (model, reason) = match app.upscale() {
         Availability::Ready { connection, model, .. } => {
             let name = if connection == model { model.clone() } else { format!("{model} \u{b7} {connection}") };
@@ -1632,7 +1650,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let request = current.scale;
     let selected = state.selected_image().cloned();
     let several = state.images.len() > 1;
-    let target = selected.as_ref().and_then(|i| request.target_for(i.input()).ok());
+    let target = selected.as_ref().and_then(|i| current.target_for(i.input()).ok());
     let picture = selected.as_ref().map(|i| i.picture());
     let crop = selected.as_ref().and_then(|i| i.crop);
     let scale_key = match request {
@@ -1647,6 +1665,10 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let creativity = current.creativity;
     let repair_model = app.compression().clone();
     let repair_job = latest_download(DownloadModel::Compression);
+    let dust_model = app.dust().clone();
+    let dust_on = app.dust_switched_on();
+    let dust_job = latest_download(DownloadModel::Dust);
+    let dust_bytes = app.download_size(DownloadModel::Dust);
     let compression_bytes = app.download_size(DownloadModel::Compression);
     let denoise_ready = app.denoise_ready();
     let denoise_job = latest_download(DownloadModel::General);
@@ -1721,6 +1743,11 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                     }
                     if result.faces > 0 {
                         line.push_str(&format!(" \u{b7} {} {}", result.faces, tr.t(if result.faces == 1 { "face restored" } else { "faces restored" })));
+                    }
+                    match result.dust_pixels {
+                        Some(0) => line.push_str(&format!(" \u{b7} {}", tr.t("no dust or scratches found"))),
+                        Some(pixels) => line.push_str(&format!(" \u{b7} {pixels} {}", tr.t("pixels cleaned"))),
+                        None => {}
                     }
                     let _ = Text::new(line).shade(Shade::Muted).show(ui);
                     // A generative result says so: its detail was drawn, not recovered.
@@ -1887,6 +1914,48 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                 edits.start_crop = true;
             }
 
+            let dust_help = tr.t("Finds dust spots, hairs and scratches, as on scanned film, and redraws those places with a generative model. Every other pixel stays as it was. It is slow, and may miss some or take a small bright detail for dust: compare before you save.");
+            let _ = Section::new(tr.t("Dust and Scratches")).initially_open(false).controls(|ui, _| about(ui, &tr, "Dust and Scratches", &dust_help)).show(ui, |ui, _| {
+                match (&dust_model, dust_job.as_ref().filter(|j| !j.state.is_final())) {
+                    (Availability::Ready { model, .. }, _) => {
+                        let mut remove = dust != DustRemoval::Off;
+                        if Switch::new(Bind::bound(&mut remove)).label(tr.t("Remove dust and scratches")).enabled(!busy).show(ui).events.committed().is_some() {
+                            edits.dust = Some(if remove { dust_on } else { DustRemoval::Off });
+                        }
+                        if dust != DustRemoval::Off {
+                            let mut only = dust == DustRemoval::Only;
+                            if Switch::new(Bind::bound(&mut only)).label(tr.t("Change nothing else")).enabled(!busy).show(ui).events.committed().is_some() {
+                                edits.dust = Some(if only { DustRemoval::Only } else { DustRemoval::First });
+                            }
+                            let note = if dust == DustRemoval::Only {
+                                tr.t("The picture keeps its size and every other pixel. The model, size, adjustments and faces are not used.")
+                            } else {
+                                tr.t("They are removed first, then the picture is enhanced.")
+                            };
+                            let _ = Text::new(note).shade(Shade::Muted).show(ui);
+                            if let Some(estimate) = &dust_estimate {
+                                Field::new(tr.t("Time")).show(ui, |ui, _| {
+                                    let _ = Text::new(estimate.clone()).show(ui);
+                                });
+                            }
+                        }
+                        Field::new(tr.t("Using")).show(ui, |ui, _| {
+                            let _ = Text::new(model.clone()).show(ui);
+                        });
+                    }
+                    (Availability::Unavailable { .. }, Some(job)) => download_progress(ui, &tr, job),
+                    (Availability::Unavailable { .. }, None) => {
+                        let size = dust_bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
+                        if Button::new(format!("{}{size}\u{2026}", tr.t("Download Dust Model"))).icon(IconId::new("cloud")).show(ui).clicked() {
+                            edits.download = Some(DownloadModel::Dust);
+                        }
+                        if let Some(JobEntry { state: JobState::Failed { message }, .. }) = &dust_job {
+                            let _ = Text::new(format!("{} {message}", tr.t("Download failed:"))).show(ui);
+                        }
+                    }
+                }
+            });
+
             let adjustments_help = tr.t("Denoise (General model): 100% removes noise as the model does; lower keeps more of the grain.\nCompression repair: removes JPEG blocks and ringing before enlarging.\nSharpen: lifts fine detail after enlarging; restored faces are not sharpened again.");
             let _ = Section::new(tr.t("Adjustments")).initially_open(false).controls(|ui, _| about(ui, &tr, "Adjustments", &adjustments_help)).show(ui, |ui, _| {
                 // Denoise: the General model's strength, once its denoise weights are installed; shown for it alone.
@@ -2026,6 +2095,9 @@ fn apply_edits(app: &mut RePixelApp, edits: PanelEdits, target: Option<repixel_c
     }
     if let Some(amount) = edits.compression {
         app.dispatch(Command::EnhanceSetCompression { amount });
+    }
+    if let Some(dust) = edits.dust {
+        app.dispatch(Command::EnhanceSetDust { dust });
     }
     if let Some(amount) = edits.denoise {
         app.dispatch(Command::EnhanceSetDenoise { amount });

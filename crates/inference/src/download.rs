@@ -5,10 +5,11 @@
 //! is the shared client's downloader. RePixel ships no model.
 
 use crate::feature::{
-    FACE_FILE, FINE_DETAIL_Q8_BYTES, art_feature, face_feature, fine_detail_feature, fine_detail_q8_file, photo_fast_feature, photo_feature, repair_feature,
-    text_feature, upscale_feature, web_photo_feature,
+    FACE_FILE, FINE_DETAIL_Q8_BYTES, art_feature, dust_feature, face_feature, fine_detail_feature, fine_detail_q8_file, photo_fast_feature, photo_feature,
+    repair_feature, text_feature, upscale_feature, web_photo_feature,
 };
-use crate::{Inference, InferenceError};
+use crate::room::Large;
+use crate::{Inference, InferenceError, WEIGHTS_FOLDER};
 use craft_ai_client::{ModelDownloadConfig, ModelDownloader, SetupPhase};
 use craft_ai_features::ModelFile;
 use repixel_core::UpscaleModel;
@@ -26,6 +27,8 @@ pub enum Downloadable {
     Faces,
     /// The compression-repair model.
     Repair,
+    /// The model that removes dust and scratches.
+    Dust,
 }
 
 /// The terms one file comes with, as its publisher states them.
@@ -92,6 +95,7 @@ pub(crate) fn files(what: Downloadable) -> Result<Vec<ModelFile>, InferenceError
         Downloadable::Upscaler(UpscaleModel::FineDetail) => fine_detail_feature(),
         Downloadable::Faces => face_feature(),
         Downloadable::Repair => repair_feature(),
+        Downloadable::Dust => dust_feature(),
     }
     .map_err(InferenceError::Setup)?;
     feature.locals.into_iter().next().map(|l| l.models).ok_or_else(|| InferenceError::Setup(format!("the {} tool lists no files", feature.id)))
@@ -125,19 +129,28 @@ pub fn download_room(what: Downloadable) -> Result<Option<crate::Room>, Inferenc
 /// [`download_room`] for the models folder `models` when known: the files already there are not counted, and the free
 /// disk is read where it is. `home` is the default models folder, where an unread graphics card's acceptance is kept.
 fn room_in(what: Downloadable, models: Option<&Path>, home: Option<&Path>) -> Result<Option<crate::Room>, InferenceError> {
-    if what != Downloadable::Upscaler(UpscaleModel::FineDetail) {
-        return Ok(None);
-    }
+    let Some(large) = large(what) else { return Ok(None) };
     // Sizes only, so asking is quick: the download itself checks every file's SHA-256.
     let there =
         |file: &ModelFile| models.is_some_and(|m| std::fs::metadata(m.join(&file.folder).join(&file.filename)).is_ok_and(|f| f.len() == file.size_bytes));
-    let converted = there(&fine_detail_q8_file());
+    // Fine detail's transformer is converted as well as fetched, unless it was before.
+    let converts = large == Large::FineDetail;
+    let converted = converts && there(&fine_detail_q8_file());
     let fetched = |f: &&ModelFile| !(converted && f.filename == repixel_upscale_diffusion::TRANSFORMER_FILE) && !there(f);
-    let writes = files(what)?.iter().filter(fetched).map(|f| f.size_bytes).sum::<u64>() + if converted { 0 } else { FINE_DETAIL_Q8_BYTES };
+    let writes = files(what)?.iter().filter(fetched).map(|f| f.size_bytes).sum::<u64>() + if converts && !converted { FINE_DETAIL_Q8_BYTES } else { 0 };
     let free = models.and_then(crate::room::free_disk);
-    let mut room = crate::room::fine_detail_room(&crate::room::Computer::this_one(home), free, writes);
+    let mut room = large.room(&crate::room::Computer::this_one(home), free, writes);
     room.folder = models.map(Path::to_path_buf);
     Ok(Some(room))
+}
+
+/// The rules `what` must meet on this computer, for a model that has any.
+fn large(what: Downloadable) -> Option<Large> {
+    match what {
+        Downloadable::Upscaler(UpscaleModel::FineDetail) => Some(Large::FineDetail),
+        Downloadable::Dust => Some(Large::Dust),
+        Downloadable::Upscaler(_) | Downloadable::Faces | Downloadable::Repair => None,
+    }
 }
 
 /// The upscale model whose download fetches the file at `path` as its main file (the same size and SHA-256), if any.
@@ -193,11 +206,11 @@ pub(crate) fn check(path: &Path, file: &ModelFile) -> Result<(), InferenceError>
 }
 
 impl Inference {
-    /// What installing `what` needs of this computer, for a model that needs more than room for its files: the
-    /// fine-detail model's free disk while it converts, on the disk of the folder models go into now, its memory and,
-    /// on a PC, its graphics card's. `None` for the others. Refused, with the reason, while a chosen folder is missing.
+    /// What installing `what` needs of this computer, for a model that needs more than room for its files (Fine detail,
+    /// the dust model): free disk, on the disk of the folder models go into now, memory and, on a PC, its graphics
+    /// card's. `None` for the others. Refused, with the reason, while a chosen folder is missing.
     pub fn download_room(&self, what: Downloadable) -> Result<Option<crate::Room>, InferenceError> {
-        if what != Downloadable::Upscaler(UpscaleModel::FineDetail) {
+        if large(what).is_none() {
             return Ok(None);
         }
         let now = self.models_folder()?;
@@ -212,7 +225,7 @@ impl Inference {
         room_in(what, Some(&now.folder), Some(&self.default_models))
     }
 
-    /// Accepts, at the person's own risk, installing and running the fine-detail model on this PC's graphics card
+    /// Accepts, at the person's own risk, installing and running the large models on this PC's graphics card
     /// although how much memory it has of its own could not be read ([`crate::UnreadCard`]). It is recorded beside the
     /// model's files for this card by name, so another card is asked about again. Refused where there is nothing to
     /// accept: on a Mac or Linux, where no card answered, and where the card's memory was read (too little is refused
@@ -294,6 +307,7 @@ impl Inference {
             Downloadable::Upscaler(UpscaleModel::FineDetail) => self.install_fine_detail_in(&first, true, &models),
             Downloadable::Upscaler(_) => self.install_upscaler_in(&first, &models).map(|i| Downloaded { model: i.model, bound: i.bound }),
             Downloadable::Repair => self.install_repair_in(&first, &models),
+            Downloadable::Dust => self.install_dust_in(&models.join(WEIGHTS_FOLDER)),
         }
     }
 }
@@ -304,7 +318,7 @@ mod tests {
 
     #[test]
     fn every_model_has_its_publishers_files_and_only_the_face_model_asks_for_terms() {
-        for what in UpscaleModel::EVERY.map(Downloadable::Upscaler).into_iter().chain([Downloadable::Faces, Downloadable::Repair]) {
+        for what in UpscaleModel::EVERY.map(Downloadable::Upscaler).into_iter().chain([Downloadable::Faces, Downloadable::Repair, Downloadable::Dust]) {
             let download = download_terms(what).unwrap();
             assert!(!download.files.is_empty() && download.bytes > 0, "{what:?} fetches something");
             assert!(download.files.iter().all(|f| !f.host.is_empty() && !f.host.contains('/')), "{what:?} names only the site");

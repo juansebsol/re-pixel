@@ -38,6 +38,7 @@ compressed for this example (`samples/sample-compressed.jpg`). These screenshots
 
 - **Six upscaling models** for photos, web images, art, text and generative detail ([below](#models)).
 - **Restoration:** face restoration, compression repair, denoise and sharpen.
+- **Dust and scratches:** removed from scanned film and prints, changing only the damaged pixels.
 - **Any output size:** a scale factor, or an exact width or height.
 - **Batch processing:** queue many images, enhance them all, and export as PNG or JPEG. Originals are never
   overwritten.
@@ -80,14 +81,15 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 
 ## System requirements
 
-| | Upscaling models | Fine detail |
+| | Upscaling models | Fine detail, Remove dust and scratches |
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM |
-| **Linux** (preview) | Available; not yet measured | Not yet available. Verified in a community test on an AMD Radeon RX 7900 XT |
+| **Linux** (preview) | Available; not yet measured | Not yet available. Fine detail was verified in a community test on an AMD Radeon RX 7900 XT |
 
 Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after.
-RePixel checks all of this before downloading Fine detail and tells you what is missing.
+Removing dust and scratches is a 2.6 GB download. RePixel checks all of this before downloading either and tells you
+what is missing.
 
 **Tested on**
 
@@ -95,6 +97,7 @@ RePixel checks all of this before downloading Fine detail and tells you what is 
 |---|---|---|
 | Apple M4 | General | 1920 × 1280 → 7680 × 5120 in about 10 s |
 | Apple M4 | Fine detail | About 40 s per 1024-px tile |
+| Apple M5 Pro | Remove dust and scratches | About 18 s per 768-px tile, about 22 minutes for a 24-megapixel scan |
 | Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Fine detail | About 45 s per 1024-px tile, 80 s for the first. Same speed with available VRAM limited to that of a 4 GB card; not yet tested on a 4 GB card |
 | Linux, KDE on Wayland | The app | Runs; models not measured yet |
 | Linux, AMD Radeon RX 7900 XT (community test) | Fine detail | 410 × 531 → 1640 × 2124 (4×) in 429 s |

@@ -1,6 +1,6 @@
 //! The runner on the Craft AI engine contract: `ModelRunner` describes and loads, `LoadedModel` runs one tile.
 
-use crate::config::{self, Config, DEFAULT_CREATIVITY, MAX_CREATIVITY};
+use crate::config::{self, Config, DEFAULT_CREATIVITY, LATENT_CHANNELS, MAX_CREATIVITY};
 use crate::resize::bicubic;
 use crate::transformer::Transformer;
 use crate::transformer_burn::{BurnTransformer, HostTransformer, activations};
@@ -34,12 +34,12 @@ const STEP_BYTES_PER_PIXEL: u64 = 512;
 
 /// Runs `work`, turning a panic inside Burn, Candle or the GPU layer into `None`. `AssertUnwindSafe` holds because a
 /// caller that gets `None` drops everything the closure touched and reports an error.
-fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(work)).ok()
 }
 
 /// Said when the GPU layer fails mid-way.
-fn card_failed(what: &str) -> AiError {
+pub(crate) fn card_failed(what: &str) -> AiError {
     AiError::new(ErrorKind::Provider, format!("The graphics card stopped while {what}. Try again."))
 }
 
@@ -62,16 +62,16 @@ static PROBE_STREAM: LazyLock<StreamId> = LazyLock::new(StreamId::allocate);
 static FREE_STREAMS: Mutex<Vec<StreamId>> = Mutex::new(Vec::new());
 
 /// A stream lent to one loaded model for its lifetime, handed back when the model is dropped.
-struct Lease(StreamId);
+pub(crate) struct Lease(StreamId);
 
 impl Lease {
-    fn take() -> Lease {
+    pub(crate) fn take() -> Lease {
         let free = FREE_STREAMS.lock().unwrap_or_else(PoisonError::into_inner).pop();
         Lease(free.unwrap_or_else(StreamId::allocate))
     }
 
     /// Runs `work` with this stream as the current one.
-    fn executes<T>(&self, work: impl FnOnce() -> T) -> T {
+    pub(crate) fn executes<T>(&self, work: impl FnOnce() -> T) -> T {
         self.0.executes(work)
     }
 }
@@ -353,7 +353,7 @@ impl LoadedDiffusion {
             // Taking turns, the card has memory of its own, which may be as little as 4 GB, so the VAE makes its large
             // layers in strips; a card that shares the computer's memory makes them whole, which is faster.
             let layers = if matches!(network, Network::Waiting(_)) { Layers::InStrips } else { Layers::Whole };
-            let vae = guarded(|| Vae::load(&mut vae_weights, &burn, half, layers))
+            let vae = guarded(|| Vae::load(&mut vae_weights, &burn, LATENT_CHANNELS, half, layers))
                 .ok_or_else(|| card_failed("loading the model"))?
                 .map_err(|e| not_this_model(&e))?;
             Ok((network, vae, bf16))
@@ -432,7 +432,7 @@ impl LoadedDiffusion {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
@@ -444,15 +444,29 @@ fn strength_refused() -> AiError {
     AiError::invalid(format!("The strength must be a whole number from 0 to {MAX_CREATIVITY}."))
 }
 
+/// A request's one tile, as RGB8 pixels with its width and height.
+pub(crate) fn tile_in(request: &Request) -> Result<(Vec<u8>, u32, u32), AiError> {
+    let bytes = match request.inputs.iter().find(|i| i.role == InputRole::Source).map(|i| &i.payload) {
+        Some(Payload::Inline { data, .. }) => data,
+        _ => return Err(AiError::invalid("The tile must be sent inline.")),
+    };
+    let image = codecs::decode(bytes).map_err(|e| AiError::invalid(format!("The tile could not be read: {e}")))?;
+    let (w, h) = image.dimensions();
+    Ok((image.convert(ChannelLayout::Rgb, codecs::SampleType::U8).into_data(), w, h))
+}
+
+/// A square tile of RGB8 pixels as a run's output, an inline PNG.
+pub(crate) fn tile_out(rgb: Vec<u8>, side: u32) -> Result<Output, AiError> {
+    let result = Image::from_u8(side, side, ChannelLayout::Rgb, rgb).map_err(|e| AiError::invalid(e.to_string()))?;
+    let options = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
+    let png = codecs::encode(&result, Format::Png, &options).map_err(|e| AiError::invalid(e.to_string()))?;
+    Ok(Output { payload: Payload::inline("image/png", png)?, label: None })
+}
+
 impl LoadedModel for LoadedDiffusion {
     fn run(&mut self, request: &Request, ctx: &RunContext) -> Result<Vec<Output>, AiError> {
         ctx.check_cancelled()?;
-        let bytes = match request.inputs.iter().find(|i| i.role == InputRole::Source).map(|i| &i.payload) {
-            Some(Payload::Inline { data, .. }) => data,
-            _ => return Err(AiError::invalid("The tile must be sent inline.")),
-        };
-        let image = codecs::decode(bytes).map_err(|e| AiError::invalid(format!("The tile could not be read: {e}")))?;
-        let (w, h) = image.dimensions();
+        let (rgb, w, h) = tile_in(request)?;
         if w != h {
             return Err(wrong_tile(self.config.tile()));
         }
@@ -460,15 +474,11 @@ impl LoadedModel for LoadedDiffusion {
             None => DEFAULT_CREATIVITY,
             Some(v) => v.as_u64().filter(|c| *c <= u64::from(MAX_CREATIVITY)).map(|c| c as u32).ok_or_else(strength_refused)?,
         };
-        let rgb = image.convert(ChannelLayout::Rgb, codecs::SampleType::U8).into_data();
         let out = self.upscale(&rgb, w, creativity, &|| ctx.is_cancelled(), &|p| ctx.progress(p))?;
         ctx.check_cancelled()?;
-        let tile = self.tile();
-        let result = Image::from_u8(tile, tile, ChannelLayout::Rgb, out).map_err(|e| AiError::invalid(e.to_string()))?;
-        let options = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
-        let png = codecs::encode(&result, Format::Png, &options).map_err(|e| AiError::invalid(e.to_string()))?;
+        let output = tile_out(out, self.tile())?;
         ctx.progress(100);
-        Ok(vec![Output { payload: Payload::inline("image/png", png)?, label: None }])
+        Ok(vec![output])
     }
 
     fn memory_bytes(&self) -> Option<u64> {

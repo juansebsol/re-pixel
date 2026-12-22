@@ -43,7 +43,7 @@ use craft::window::Prefix;
 use craft::window::policy;
 use craft::window::restore::Store;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
-use repixel_core::{ComparisonMode, ScaleRequest, UpscaleModel};
+use repixel_core::{ComparisonMode, DustRemoval, ScaleRequest, UpscaleModel};
 use repixel_engine::{Availability, Command, DownloadModel, Engine, EngineError, Event, JobKind, Outcome, Services, UnreadCard};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -119,6 +119,8 @@ pub struct RePixelApp {
     denoise: bool,
     /// Whether compression can be repaired, as `models.status` last reported.
     compression: Availability,
+    /// Whether dust and scratches can be removed, as `models.status` last reported.
+    dust: Availability,
     /// The download window of a model whose terms must be accepted first (the face model's), or that needs more of
     /// the computer than room for its files (the fine-detail model's), while it is open.
     pub(crate) download_window: Option<DownloadWindow>,
@@ -160,21 +162,31 @@ pub(crate) struct ExportWindow {
     pub(crate) quality: Option<f64>,
 }
 
-/// Whether each model can run, and whether faces can be restored, as the engine reports it.
-fn model_statuses(engine: &mut Engine) -> (BTreeMap<UpscaleModel, Availability>, Availability, bool, Availability) {
-    let none = |reason: String| Availability::Unavailable { reason };
-    match engine.execute(Command::ModelsStatus) {
-        Ok(Outcome::ModelsStatus { models, faces, denoise, compression }) => (models, faces, denoise, compression),
-        Ok(_) => (UpscaleModel::ALL.iter().map(|&m| (m, none(String::new()))).collect(), none(String::new()), false, none(String::new())),
-        Err(e) => (UpscaleModel::ALL.iter().map(|&m| (m, none(e.to_string()))).collect(), none(e.to_string()), false, none(e.to_string())),
-    }
+/// Whether each model can run, as the engine reports it.
+struct ModelStatuses {
+    models: BTreeMap<UpscaleModel, Availability>,
+    faces: Availability,
+    denoise: bool,
+    compression: Availability,
+    dust: Availability,
+}
+
+fn model_statuses(engine: &mut Engine) -> ModelStatuses {
+    let reason = match engine.execute(Command::ModelsStatus) {
+        Ok(Outcome::ModelsStatus { models, faces, denoise, compression, dust }) => return ModelStatuses { models, faces, denoise, compression, dust },
+        Ok(_) => String::new(),
+        Err(e) => e.to_string(),
+    };
+    let none = Availability::Unavailable { reason };
+    let models = UpscaleModel::ALL.iter().map(|&m| (m, none.clone())).collect();
+    ModelStatuses { models, faces: none.clone(), denoise: false, compression: none.clone(), dust: none }
 }
 
 impl RePixelApp {
     /// An app over `engine` with settings in memory and no host services: no dialogs, menus or background
     /// decoding (tests).
     pub fn new(mut engine: Engine, tr: Tr) -> Self {
-        let (models, faces, denoise, compression) = model_statuses(&mut engine);
+        let ModelStatuses { models, faces, denoise, compression, dust } = model_statuses(&mut engine);
         let (settings, _) = SettingsStore::open(Location::Memory);
         let mut env = RootEnv::default();
         if let Ok(theme) = ThemeId::parse(THEME) {
@@ -204,6 +216,7 @@ impl RePixelApp {
             faces,
             denoise,
             compression,
+            dust,
             download_window: None,
             export_window: None,
             downloads_after: Vec::new(),
@@ -213,7 +226,7 @@ impl RePixelApp {
         app.download_bytes = UpscaleModel::EVERY
             .map(DownloadModel::upscaler)
             .into_iter()
-            .chain([DownloadModel::Compression, DownloadModel::Faces])
+            .chain([DownloadModel::Compression, DownloadModel::Dust, DownloadModel::Faces])
             .filter_map(|m| match app.engine.execute(Command::ModelsTerms { model: m }) {
                 Ok(Outcome::Terms { bytes, .. }) => Some((m, bytes)),
                 _ => None,
@@ -303,6 +316,23 @@ impl RePixelApp {
         self.denoise
     }
 
+    /// Whether dust and scratches can be removed, as the engine last reported.
+    pub fn dust(&self) -> &Availability {
+        &self.dust
+    }
+
+    /// What switching the removal of dust on asks for: the picture is enhanced after it, where its enlarging model can
+    /// run, and nothing else is done where it cannot.
+    pub fn dust_switched_on(&self) -> DustRemoval {
+        if matches!(self.upscale(), Availability::Ready { .. }) { DustRemoval::First } else { DustRemoval::Only }
+    }
+
+    /// Whether what the selected image's settings run first can run: its enlarging model, or the dust model when nothing
+    /// but dust and scratches is to change.
+    fn needed(&self) -> &Availability {
+        if self.engine.state().current().dust == DustRemoval::Only { &self.dust } else { self.upscale() }
+    }
+
     /// Whether compression can be repaired, as the engine last reported.
     pub fn compression(&self) -> &Availability {
         &self.compression
@@ -320,7 +350,8 @@ impl RePixelApp {
 
     /// Asks the engine again whether upscaling can run.
     fn refresh_upscale(&mut self) {
-        (self.models, self.faces, self.denoise, self.compression) = model_statuses(&mut self.engine);
+        ModelStatuses { models: self.models, faces: self.faces, denoise: self.denoise, compression: self.compression, dust: self.dust } =
+            model_statuses(&mut self.engine);
     }
 
     /// What `model`'s download fetches, in bytes.
@@ -400,6 +431,10 @@ impl RePixelApp {
                                     // Downloaded to be used: the selected image's repair starts at half strength.
                                     let _ = self.engine.execute(Command::EnhanceSetCompression { amount: 50 });
                                 }
+                                Some(DownloadModel::Dust) => {
+                                    let dust = self.dust_switched_on();
+                                    let _ = self.engine.execute(Command::EnhanceSetDust { dust });
+                                }
                                 None => {}
                             }
                             let text = format!("{} {}", self.tr.t("Installed"), entry.output.clone().unwrap_or_default());
@@ -455,7 +490,7 @@ impl RePixelApp {
 
     /// Why Enhance cannot run for the selected image, when it cannot.
     pub(crate) fn run_refusal(&self) -> Option<String> {
-        if let Availability::Unavailable { reason } = self.upscale() {
+        if let Availability::Unavailable { reason } = self.needed() {
             return Some(reason.clone());
         }
         self.unavailable(&Command::EnhanceRunSelection { save: None })
@@ -639,7 +674,7 @@ impl RePixelApp {
         let interface = &self.settings.get().interface;
         states.push((PanelCommands::Enhancement.into(), !state.images.is_empty(), Some(interface.side_panel && !state.images.is_empty())));
         states.push((PanelCommands::Queue.into(), !state.images.is_empty(), Some(interface.queue && !state.images.is_empty())));
-        let ready = matches!(self.upscale(), Availability::Ready { .. });
+        let ready = matches!(self.needed(), Availability::Ready { .. });
         let run = ready && self.engine.check(&Command::EnhanceRunSelection { save: None }).is_ok();
         let selected_active = |kind| state.selection.iter().any(|id| state.active_job(*id, kind).is_some());
         let export = self.engine.check(&Command::ExportRunSelection { spec: repixel_core::ExportSpec::default(), folder: None }).is_ok()
@@ -886,6 +921,7 @@ impl RePixelApp {
         let model = window.model;
         let title = match model {
             DownloadModel::Faces => tr.t("Download Face Model"),
+            DownloadModel::Dust => tr.t("Download Dust Model"),
             // The model's name in the panel, in our own words; the facts and files below credit its publisher.
             DownloadModel::FineDetail => format!("{} {}", tr.t("Download"), tr.t(UpscaleModel::FineDetail.label())),
             _ => format!("{} {}", tr.t("Download"), model.label()),
@@ -934,7 +970,7 @@ impl RePixelApp {
                                 "{} {} GB {}",
                                 tr.t("My graphics card has at least"),
                                 card_memory >> 30,
-                                tr.t("of its own memory; install and run Fine detail on it at my own risk")
+                                tr.t("of its own memory; install and run this model on it at my own risk")
                             );
                             let _ = Checkbox::new(Bind::bound(&mut window.risk_accepted)).label(label).show(ui);
                         } else if let Some(refusal) = &needs.refusal {
@@ -1029,6 +1065,7 @@ fn model_summary(tr: &Tr, model: DownloadModel) -> Option<String> {
     match model {
         DownloadModel::FineDetail => Some(tr.t("Draws new detail as it enlarges: the most detailed model, and the slowest.")),
         DownloadModel::Faces => Some(tr.t("Restores faces after enlarging.")),
+        DownloadModel::Dust => Some(tr.t("Removes dust spots, hairs and scratches, as on scanned film, and redraws only those places.")),
         _ => None,
     }
 }

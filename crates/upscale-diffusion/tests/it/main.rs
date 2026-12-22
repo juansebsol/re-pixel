@@ -1,7 +1,7 @@
 //! The diffusion runner against the shared engine contract (a small synthetic model of the same architecture), against
 //! PyTorch's bicubic enlargement, and against the publisher's own pipeline with the real model when its files are in
-//! `models/cache/kandinsky-imagesr-2.0/` (or `$REPIXEL_MODELS_DIR/kandinsky-imagesr-2.0/`). Tests that need a graphics
-//! card say so and pass on a computer without one; `REPIXEL_MODELS_REQUIRED=1` makes missing model files a failure.
+//! `models/cache/kandinsky-imagesr-2.0/` and `models/cache/flux.2-klein-4b/` (or those folders in `$REPIXEL_MODELS_DIR`).
+//! Tests that need a graphics card say so and pass on a computer without one; `REPIXEL_MODELS_REQUIRED=1` makes missing model files a failure.
 
 use candle_core::{DType, Device, Tensor};
 use craft::image_codecs::{ChannelLayout, EncodeOptions, Format, Image, decode, encode};
@@ -16,6 +16,8 @@ use repixel_upscale_diffusion::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod klein;
 
 /// Whether a graphics card Fine detail runs on answers: a hardware one. A software card, which runs on the processor
 /// (GitHub's Linux and Windows runners have one), is skipped: the app does not run Fine detail on it either (on a PC it
@@ -174,6 +176,19 @@ fn synthetic(dir: &Path) -> PathBuf {
     let transformer = dir.join(TRANSFORMER_FILE);
     t.save(&transformer);
 
+    synthetic_vae(16).save(&dir.join(VAE_FILE));
+
+    let config = serde_json::json!({
+        "model_dim": width, "ff_dim": ff, "num_visual_blocks": blocks, "in_visual_dim": 16, "out_visual_dim": 16,
+        "time_dim": time, "patch_size": [1, 2, 2], "axes_dims": [8, 12, 12], "baked_timesteps": BAKED,
+        "baked_latent_size": 8, "baked_visual_modulation": true, "visual_cond": false
+    });
+    std::fs::write(dir.join(CONFIG_FILE), serde_json::to_vec(&config).unwrap()).unwrap();
+    transformer
+}
+
+/// A VAE of widths 32 and 64 for a latent of `latent` channels.
+fn synthetic_vae(latent: usize) -> Synth {
     let mut v = Synth::new();
     let widths = [32, 64, 64, 64];
     v.conv("encoder.conv_in", 3, 32, 3);
@@ -189,8 +204,8 @@ fn synthetic(dir: &Path) -> PathBuf {
     }
     v.middle("encoder.mid_block", c);
     v.norm("encoder.conv_norm_out", c);
-    v.conv("encoder.conv_out", c, 32, 3);
-    v.conv("decoder.conv_in", 16, 64, 3);
+    v.conv("encoder.conv_out", c, 2 * latent, 3);
+    v.conv("decoder.conv_in", latent, 64, 3);
     v.middle("decoder.mid_block", 64);
     let mut c = 64;
     for (i, w) in widths.iter().rev().enumerate() {
@@ -204,15 +219,7 @@ fn synthetic(dir: &Path) -> PathBuf {
     }
     v.norm("decoder.conv_norm_out", c);
     v.conv("decoder.conv_out", c, 3, 3);
-    v.save(&dir.join(VAE_FILE));
-
-    let config = serde_json::json!({
-        "model_dim": width, "ff_dim": ff, "num_visual_blocks": blocks, "in_visual_dim": 16, "out_visual_dim": 16,
-        "time_dim": time, "patch_size": [1, 2, 2], "axes_dims": [8, 12, 12], "baked_timesteps": BAKED,
-        "baked_latent_size": 8, "baked_visual_modulation": true, "visual_cond": false
-    });
-    std::fs::write(dir.join(CONFIG_FILE), serde_json::to_vec(&config).unwrap()).unwrap();
-    transformer
+    v
 }
 
 fn request(side: u32, creativity: Option<serde_json::Value>) -> Request {
@@ -388,7 +395,7 @@ fn damaged_and_hostile_weight_files_are_errors_not_panics() {
         ("a shape that does not fill its bytes", file_with(r#"{"a":{"dtype":"BF16","shape":[3],"data_offsets":[0,4]}}"#, 4)),
         ("a shape that overflows", file_with(r#"{"a":{"dtype":"F32","shape":[4294967296,4294967296,16],"data_offsets":[0,4]}}"#, 4)),
         ("a negative dimension", file_with(r#"{"a":{"dtype":"F32","shape":[-1],"data_offsets":[0,4]}}"#, 4)),
-        ("an integer type", file_with(r#"{"a":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}}"#, 8)),
+        ("an integer type", file_with(r#"{"a":{"dtype":"I32","shape":[1],"data_offsets":[0,4]}}"#, 4)),
         ("a valid file of another model", file_with(r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#, 4)),
     ];
     for (why, bytes) in cases {
@@ -443,11 +450,15 @@ fn converting_refuses_what_is_not_the_publishers_transformer() {
 
 // ------------------------------------------------------------------------------------------------ the real model
 
+/// Where the real models' files are, when a computer has them.
+fn models_dir() -> PathBuf {
+    std::env::var_os("REPIXEL_MODELS_DIR").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/cache"), PathBuf::from)
+}
+
 /// The real model's files, when they are there: RePixel's 8-bit transformer file (what an install keeps), or else the
 /// publisher's.
 fn real_model() -> Option<PathBuf> {
-    let dir = std::env::var_os("REPIXEL_MODELS_DIR").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/cache"), PathBuf::from);
-    let folder = dir.join("kandinsky-imagesr-2.0");
+    let folder = models_dir().join("kandinsky-imagesr-2.0");
     let weights = [QUANTIZED_FILE, TRANSFORMER_FILE].map(|f| folder.join(f)).into_iter().find(|p| p.is_file()).unwrap_or_else(|| folder.join(QUANTIZED_FILE));
     if !weights.is_file() {
         assert_ne!(std::env::var("REPIXEL_MODELS_REQUIRED").as_deref(), Ok("1"), "{} is required but missing", weights.display());

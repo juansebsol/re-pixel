@@ -130,7 +130,8 @@ impl Inference {
             .into_iter()
             .filter_map(|(what, role, _)| {
                 let file = self.running_file(role)?;
-                let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
+                let beside = (what == Downloadable::Dust).then(|| file.with_file_name(repixel_upscale_diffusion::KLEIN_FILE));
+                let bytes = std::iter::once(&file).chain(&beside).filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
                 (!inside(&file, &folder)).then_some(InstalledElsewhere { what, file, bytes })
             })
             .collect())
@@ -166,7 +167,7 @@ impl Inference {
     }
 
     /// Each of RePixel's tools: what downloads it, its role, and the file its install writes into the models folder.
-    fn tools(&self) -> [(Downloadable, &Role, &'static str); 9] {
+    fn tools(&self) -> [(Downloadable, &Role, &'static str); 10] {
         [
             (Downloadable::Upscaler(UpscaleModel::General), &self.upscale, WEIGHTS_FILE),
             (Downloadable::Upscaler(UpscaleModel::Photo), &self.photo, PHOTO_FILE),
@@ -176,12 +177,13 @@ impl Inference {
             (Downloadable::Upscaler(UpscaleModel::Text), &self.text, TEXT_WEIGHTS_FILE),
             (Downloadable::Upscaler(UpscaleModel::FineDetail), &self.fine_detail, repixel_upscale_diffusion::QUANTIZED_FILE),
             (Downloadable::Repair, &self.repair, REPAIR_FILE),
+            (Downloadable::Dust, &self.dust, repixel_upscale_diffusion::KLEIN_VAE_FILE),
             (Downloadable::Faces, &self.faces, FACE_WEIGHTS_FILE),
         ]
     }
 
     /// The file `role`'s chosen route runs from, when it is there.
-    fn running_file(&self, role: &Role) -> Option<PathBuf> {
+    pub(crate) fn running_file(&self, role: &Role) -> Option<PathBuf> {
         self.client.local_route_for(role).ok().flatten()?.file.map(PathBuf::from).filter(|f| f.is_file())
     }
 }
@@ -192,6 +194,7 @@ fn model_name(what: Downloadable) -> &'static str {
         Downloadable::Upscaler(model) => model.label(),
         Downloadable::Faces => "The face model",
         Downloadable::Repair => "The compression-repair model",
+        Downloadable::Dust => "The dust model",
     }
 }
 

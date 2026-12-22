@@ -14,6 +14,7 @@
 pub mod comparison;
 pub mod detail;
 pub mod dimensions;
+pub mod dust;
 pub mod error;
 pub mod export;
 pub mod faces;
@@ -29,6 +30,7 @@ pub mod straighten;
 pub use comparison::ComparisonMode;
 pub use detail::{MAX_SHRINK, SourceDetail};
 pub use dimensions::{Dimensions, MAX_EDGE, MAX_PIXELS};
+pub use dust::DustRemoval;
 pub use error::CoreError;
 pub use export::{ExportFormat, ExportSpec, JpegQuality};
 pub use faces::FaceRestore;

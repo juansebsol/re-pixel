@@ -5,8 +5,8 @@
 //! the code that runs them, never before.
 
 use repixel_core::{
-    ComparisonMode, CropRatio, Dimensions, ExportSpec, FaceRestore, ImageId, JobId, Orientation, PhotoVersion, Region, ScaleRequest, SourceDetail, Straighten,
-    UpscaleModel,
+    ComparisonMode, CropRatio, Dimensions, DustRemoval, ExportSpec, FaceRestore, ImageId, JobId, Orientation, PhotoVersion, Region, ScaleRequest, SourceDetail,
+    Straighten, UpscaleModel,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -103,6 +103,9 @@ pub enum Command {
     /// Sets how strongly JPEG artefacts are repaired before enlarging, 0 to 100 percent (0: off; needs the repair model).
     #[serde(rename = "enhance.set_compression")]
     EnhanceSetCompression { amount: u8 },
+    /// Sets whether dust and scratches are removed, and whether anything else is done (needs the dust model).
+    #[serde(rename = "enhance.set_dust")]
+    EnhanceSetDust { dust: DustRemoval },
     /// Sets how much new detail the fine-detail model draws, 0 to 8 (other models ignore it).
     #[serde(rename = "enhance.set_creativity")]
     EnhanceSetCreativity { level: u8 },
@@ -229,6 +232,9 @@ pub enum DownloadModel {
     Text,
     /// The compression-repair model (1xDeJPG RealPLKSR).
     Compression,
+    /// The model that removes dust and scratches (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB; a Mac with
+    /// 16 GB, or a Windows PC with 16 GB and a graphics card with 4 GB of its own).
+    Dust,
     /// The face restorer (GFPGAN v1.4) with its face finder (YuNet).
     Faces,
     /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB, or a
@@ -260,6 +266,7 @@ impl DownloadModel {
             DownloadModel::Art => "Real-ESRGAN Anime v3",
             DownloadModel::Text => "2x Text2HD RealPLKSR",
             DownloadModel::Compression => "1xDeJPG RealPLKSR",
+            DownloadModel::Dust => "FLUX.2 [klein] 4B",
             DownloadModel::Faces => "GFPGAN v1.4",
             DownloadModel::FineDetail => "Kandinsky ImageSR 2.0",
         }
@@ -275,6 +282,7 @@ impl DownloadModel {
             DownloadModel::Art => repixel_inference::Downloadable::Upscaler(UpscaleModel::Art),
             DownloadModel::Text => repixel_inference::Downloadable::Upscaler(UpscaleModel::Text),
             DownloadModel::Compression => repixel_inference::Downloadable::Repair,
+            DownloadModel::Dust => repixel_inference::Downloadable::Dust,
             DownloadModel::Faces => repixel_inference::Downloadable::Faces,
             DownloadModel::FineDetail => repixel_inference::Downloadable::Upscaler(UpscaleModel::FineDetail),
         }
@@ -437,6 +445,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         needs_selection: false,
     },
     CommandInfo {
+        id: "enhance.set_dust",
+        summary: "Set whether dust and scratches are removed (needs the dust model; slow): off, first (then the picture is enlarged) or only (nothing else is done: the picture keeps its size and every other pixel)",
+        kind: CommandKind::Change,
+        args: Some(r#"{"dust": "off" | "first" | "only"}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
         id: "enhance.apply_to_all",
         summary: "Give every open image the selected image's settings (each image otherwise keeps its own)",
         kind: CommandKind::Change,
@@ -513,7 +528,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         id: "models.download",
-        summary: "Download a model (general, web_photo, art, text, compression or faces) from its publisher and install it, in the background; the face model's terms must be accepted, and on a PC whose graphics card's memory cannot be read the fine-detail model's risk (accept_unread_card)",
+        summary: "Download a model (general, web_photo, art, text, compression, dust or faces) from its publisher and install it, in the background; the face model's terms must be accepted, and on a PC whose graphics card's memory cannot be read the fine-detail and dust models' risk (accept_unread_card)",
         kind: CommandKind::Change,
         args: Some(r#"{"model": "faces", "accept_terms": true}"#),
         needs_selection: false,
@@ -594,6 +609,7 @@ impl Command {
             Command::EnhanceApplyToAll => "enhance.apply_to_all",
             Command::EnhanceSetDenoise { .. } => "enhance.set_denoise",
             Command::EnhanceSetCompression { .. } => "enhance.set_compression",
+            Command::EnhanceSetDust { .. } => "enhance.set_dust",
             Command::EnhanceOutputSize => "enhance.output_size",
             Command::EnhanceRun { .. } => "enhance.run",
             Command::EnhanceRunAll { .. } => "enhance.run_all",
@@ -672,6 +688,9 @@ pub enum Outcome {
         /// The whole run, when the tile time is known.
         #[serde(skip_serializing_if = "Option::is_none")]
         seconds: Option<f32>,
+        /// Removing dust and scratches first, when that is on. When nothing else is done, `passes` and `tiles` are 0.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dust: Option<DustEstimate>,
     },
     /// Whether each model can run: `upscale` is the General model, `web_photo` the web-photo model, `faces` the face
     /// restorer.
@@ -682,6 +701,8 @@ pub enum Outcome {
         denoise: bool,
         /// Whether compression can be repaired.
         compression: Availability,
+        /// Whether dust and scratches can be removed.
+        dust: Availability,
     },
     /// A background job was queued.
     Started { job: JobEntry },
@@ -716,6 +737,16 @@ pub enum Outcome {
         /// Models RePixel runs from another folder, where they stay.
         elsewhere: Vec<ModelElsewhere>,
     },
+}
+
+/// What removing dust and scratches would take.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct DustEstimate {
+    /// Tiles the model redraws.
+    pub tiles: u32,
+    /// Seconds a tile takes, once measured in this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds_per_tile: Option<f32>,
 }
 
 /// What installing a large model needs of this computer, what it has, and how long the model typically takes.
@@ -894,6 +925,7 @@ mod tests {
             Command::EnhanceApplyToAll,
             Command::EnhanceSetDenoise { amount: 50 },
             Command::EnhanceSetCompression { amount: 60 },
+            Command::EnhanceSetDust { dust: DustRemoval::First },
             Command::EnhanceSetCreativity { level: 2 },
             Command::EnhanceEstimate,
             Command::EnhanceOutputSize,

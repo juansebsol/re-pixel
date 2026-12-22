@@ -18,6 +18,8 @@ pub enum WeightsError {
     Unreadable(String),
     #[error("{0} is not a safetensors file")]
     NotSafetensors(String),
+    #[error("{0} is not a GGUF file")]
+    NotGguf(String),
     #[error("the weights have no {0}")]
     Missing(String),
     #[error("{name} has shape {got:?}; this model needs {want:?}")]
@@ -37,6 +39,8 @@ pub(crate) enum Dtype {
     F32,
     /// Bytes: the packed blocks of an 8-bit (Q8_0) weight in RePixel's converted file.
     U8,
+    /// Whole numbers, which a training framework leaves in a file (a batch norm's counter) and no network here reads.
+    I64,
 }
 
 impl Dtype {
@@ -45,6 +49,7 @@ impl Dtype {
             Dtype::Bf16 => 2,
             Dtype::F32 => 4,
             Dtype::U8 => 1,
+            Dtype::I64 => 8,
         }
     }
 
@@ -54,6 +59,7 @@ impl Dtype {
             Dtype::Bf16 => "BF16",
             Dtype::F32 => "F32",
             Dtype::U8 => "U8",
+            Dtype::I64 => "I64",
         }
     }
 }
@@ -102,6 +108,7 @@ impl Weights {
                 Some("BF16") => Dtype::Bf16,
                 Some("F32") => Dtype::F32,
                 Some("U8") => Dtype::U8,
+                Some("I64") => Dtype::I64,
                 _ => return Err(WeightsError::Dtype(tensor)),
             };
             let shape = info
@@ -167,7 +174,7 @@ impl Weights {
         Ok(match dtype {
             Dtype::Bf16 => bytes.as_chunks::<2>().0.iter().map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16)).collect(),
             Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
-            Dtype::U8 => return Err(WeightsError::Dtype(name.to_owned())),
+            Dtype::U8 | Dtype::I64 => return Err(WeightsError::Dtype(name.to_owned())),
         })
     }
 }

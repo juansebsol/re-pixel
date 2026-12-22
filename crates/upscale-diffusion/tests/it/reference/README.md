@@ -16,3 +16,11 @@ integer arithmetic only so that another language draws the same pixels.
   - Weights: Kandinsky ImageSR 2.0 at revision `44f95143faaac940723baba66e82ad01e8f0cba7`, checked by SHA-256.
   - Precision: the transformer in BF16 (as the baked model requires), the VAE in f32, on the graphics card (PyTorch's
     MPS) of a MacBook Air M4.
+- `klein-dust.png`: the 256 × 256 crop at (128, 128) of the 768-px tile that the dust model's own pipeline gives for the
+  scene at 768 px, in 2 steps.
+  - Code: Diffusers 0.43.0's `Flux2KleinPipeline` (Apache-2.0) with PyTorch 2.16.0, given the runner's starting noise and
+    the full-precision encoding of the instruction in `src/klein/remove-dust.q8`.
+  - Weights: the published 4-bit transformer (`unsloth/FLUX.2-klein-4B-GGUF`, revision
+    `a09d5bb51ac4000ccd9643d10e9db3ed14200508`), unpacked to f32, and the VAE of `black-forest-labs/FLUX.2-klein-4B`,
+    revision `e7b7dc27f91deacad38e78976d1f2b499d76a294`; both checked by SHA-256.
+  - Precision: f32, on the graphics card (PyTorch's MPS) of an Apple M5 Pro.

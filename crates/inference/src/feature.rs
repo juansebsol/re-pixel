@@ -508,6 +508,68 @@ pub fn fine_detail_feature() -> Result<Feature, String> {
     })
 }
 
+/// FLUX.2 [klein] 4B in 4 bits, the dust model: Unsloth's conversion of Black Forest Labs' model, at the revision RePixel
+/// pins on Hugging Face.
+pub const DUST_REVISION: &str = "a09d5bb51ac4000ccd9643d10e9db3ed14200508";
+/// Its size in bytes and SHA-256 (Hugging Face's own fingerprint of the file).
+pub const DUST_TRANSFORMER_BYTES: u64 = 2_460_394_048;
+pub const DUST_TRANSFORMER_SHA256: &str = "d7d4c306c1ad9568a26d33cfd32a35aefdb180ca134e76e40d7acdf04b7e62f5";
+/// The model's own VAE, from Black Forest Labs' repository at the revision RePixel pins.
+pub const DUST_VAE_REVISION: &str = "e7b7dc27f91deacad38e78976d1f2b499d76a294";
+pub const DUST_VAE_BYTES: u64 = 168_120_878;
+pub const DUST_VAE_SHA256: &str = "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04";
+/// The model's name for people (the credit line).
+pub const DUST_LABEL: &str = repixel_upscale_diffusion::KLEIN_MODEL_LABEL;
+
+/// The dust tool: capability `image.edit`, one source tile in, the same tile redrawn without dust and scratches; on the
+/// graphics card through Burn. Both files are used as they are published.
+pub fn dust_feature() -> Result<Feature, String> {
+    let file = |filename: &str, (size_bytes, sha256): (u64, &str), address: String, page: &str, note: &str| ModelFile {
+        folder: WEIGHTS_FOLDER.to_owned(),
+        filename: filename.to_owned(),
+        size_bytes,
+        sha256: sha256.to_owned(),
+        source: Source::Url { url: format!("https://huggingface.co/{address}") },
+        licence: Licence {
+            name: "Apache-2.0".to_owned(),
+            url: Some(format!("https://huggingface.co/{page}")),
+            accept_required: false,
+            note: Some(note.to_owned()),
+        },
+    };
+    let transformer = file(
+        repixel_upscale_diffusion::KLEIN_FILE,
+        (DUST_TRANSFORMER_BYTES, DUST_TRANSFORMER_SHA256),
+        format!("unsloth/FLUX.2-klein-4B-GGUF/resolve/{DUST_REVISION}/flux-2-klein-4b-Q4_0.gguf"),
+        "unsloth/FLUX.2-klein-4B-GGUF",
+        "By Black Forest Labs, converted to 4 bits by Unsloth; its training data is not described.",
+    );
+    let vae = file(
+        repixel_upscale_diffusion::KLEIN_VAE_FILE,
+        (DUST_VAE_BYTES, DUST_VAE_SHA256),
+        format!("black-forest-labs/FLUX.2-klein-4B/resolve/{DUST_VAE_REVISION}/vae/diffusion_pytorch_model.safetensors"),
+        "black-forest-labs/FLUX.2-klein-4B",
+        "The model's own VAE, by Black Forest Labs.",
+    );
+    let needs = if cfg!(target_os = "macos") {
+        "Needs a Mac with Apple silicon and at least 16 GB of memory."
+    } else {
+        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
+    };
+    let mut feature = upscale_tool(
+        crate::DUST_ROLE,
+        "Remove dust and scratches",
+        "Finds dust spots, hairs and scratches, as on a scan of film, and redraws only those places.",
+        DUST_LABEL,
+        "flux2-klein-edit",
+        transformer,
+        vec![route(repixel_upscale_diffusion::ENGINE, repixel_upscale_diffusion::KLEIN_MODEL_ID, DUST_LABEL, false, needs)],
+    )?;
+    feature.capability = CapabilityId::parse(repixel_upscale_diffusion::KLEIN_CAPABILITY).map_err(|e| e.to_string())?;
+    feature.locals.iter_mut().for_each(|recipe| recipe.models.push(vae.clone()));
+    Ok(feature)
+}
+
 /// GFPGAN v1.4 as TencentARC publishes it (GitHub release v1.3.4): PyTorch's older checkpoint layout.
 pub const FACE_FILE: &str = "GFPGANv1.4.pth";
 /// Its size in bytes.

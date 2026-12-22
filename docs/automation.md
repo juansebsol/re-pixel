@@ -34,6 +34,7 @@ repixel-cli models folder "/Volumes/Big/AI models"        # models go there from
 repixel-cli models folder --default                       # back to the default folder
 repixel-cli upscale --model fine-detail --creativity 2 photo.jpg   # draw new detail, gently; prints what it will take first
 repixel-cli upscale --denoise 40 --repair-compression 70 photo.jpg   # keep more grain; repair JPEG first
+repixel-cli upscale --dust only scan.png                # remove dust and scratches and change nothing else
 repixel-cli upscale --crop 400,300,1280,720 photo.jpg   # enlarge only the 1280 × 720 part whose top-left is at 400, 300
 repixel-cli upscale --crop-ratio 16:9 photo.jpg         # enlarge only the largest centred 16:9 part
 repixel-cli upscale --rotate 90 --flip horizontal photo.jpg   # mirror, then turn a quarter clockwise, then enlarge
@@ -98,13 +99,17 @@ Engine commands for enhancement settings:
 - `enhance.set_compression` (`{"amount":60}`, 0 to 100 percent): JPEG repair before enlarging, by the compression
   repair model at 1×, blended with the original by the amount. 0 (off) by default; with it on, runs are refused
   until the repair model can run;
+- `enhance.set_dust` (`{"dust":"first"}`, `"only"` or `"off"`, the default): `first` removes dust, hairs and scratches
+  before anything else runs; `only` removes them and changes nothing else, so the picture keeps its size and the model,
+  size, faces and adjustments are not used. Refused at the run until its model can run. Results report `dust_pixels`
+  (how many pixels changed), and `enhance.estimate` adds `dust` (`tiles`, and `seconds_per_tile` once measured);
 - `enhance.set_faces` (`{"faces":{"restore":true,"strength":80}}`, strength 0 to 100 percent): whether faces are
   restored after enlarging. Off by default. With it on, `enhance.run` and `enhance.run_all` are refused (with the
   reason) until the face model can run; results report `faces` (how many were restored);
 - `enhance.set_scale`.
 
 `repixel-cli upscale` takes the same as `--model general|photo|web-photo|art|text|fine-detail`, `--creativity 0-8` (4 by
-default), `--detail auto|full|2|3|4` (Auto by default), `--faces` and `--face-strength 0-100` (80 by default). Before
+default), `--detail auto|full|2|3|4` (Auto by default), `--faces` and `--face-strength 0-100` (80 by default), and `--dust off|first|only`. Before
 each picture `fine-detail` enlarges, it prints the estimate.
 
 Engine commands for enhancement:
@@ -119,12 +124,12 @@ Engine commands for enhancement:
   `models.status`, which reports each model (`upscale`, `web_photo`, `faces`) and where it runs
   (`"devices": "Metal GPU"`);
 - `models.terms` (`{"model":"faces"}`, or `general`, `web_photo`): each file the download fetches, its size, site and terms, and whether the
-  terms must be accepted (`{"result":"terms","files":[…],"bytes":…}`). For `fine_detail` it adds `needs`: the free
+  terms must be accepted (`{"result":"terms","files":[…],"bytes":…}`). For `fine_detail` and `dust` it adds `needs`: the free
   disk the install needs while it converts (`disk`), what is free (`disk_free`) on the disk of the models folder
   (`folder`), the memory it needs (`memory`)
   and this computer's (`memory_here`), why it cannot be installed here when it cannot (`refusal`, which the download
   is refused with), and a tile's typical time on an Apple M4 with the preparing its first run adds
-  (`seconds_per_tile`, `setup_seconds`). For `fine_detail` and `faces` it adds `facts`, what the model is: `name`,
+  (`seconds_per_tile`, `setup_seconds`). For `fine_detail`, `dust` and `faces` it adds `facts`, what the model is: `name`,
   `maker`, `parameters`, its `decoder` (`name`, `maker`, `parameters`), the `precision` RePixel keeps its weights in
   and the `published_precision` it converts them from, its `method`, `scales` and what its publisher says of its
   `training` data, each where known. The panel shows them in a window before the download (the facts on its Model
@@ -132,9 +137,9 @@ Engine commands for enhancement:
 - `models.set_photo_version` (`{"version":"detailed"}` or `"faster"`): which model Photo runs for every image, as
   Preferences' Photo model sets it; an image keeps Photo as its choice, and the version is fixed when an enhancement
   is queued;
-- `models.status`: `{"models":{"general":…,"photo":…,"photo_fast":…,"web_photo":…,"art":…,"text":…},"faces":…,"denoise":true|false,"compression":…}`,
+- `models.status`: `{"models":{"general":…,"photo":…,"photo_fast":…,"web_photo":…,"art":…,"text":…},"faces":…,"denoise":true|false,"compression":…,"dust":…}`,
   each an availability (`"status":"ready"` with the model and devices, or `"unavailable"` with the reason);
-- `models.download` (`{"model":"general"}`, `web_photo`, `art`, `text`, `compression`, or `{"model":"faces","accept_terms":true}`):
+- `models.download` (`{"model":"general"}`, `web_photo`, `art`, `text`, `compression`, `dust`, or `{"model":"faces","accept_terms":true}`):
   downloads a model from its publishers as a background job (`"kind":"download"`, named after the model, progress in
   KiB, no image), checks each file's size and SHA-256, converts and installs it. The face model's download is refused
   without `accept_terms`; the upscale models have no terms to accept. A download of a model already under way is
