@@ -20,7 +20,8 @@
 //! draws detail of its own (a diffusion model) runs on fixed windows that overlap by a quarter
 //! ([`TileRunner::windows`]): a picture smaller than a window is padded past its edge (a narrow mirrored band, then
 //! repeated) and cropped after, and the windows are blended by a Hann window kept at full weight on the picture's
-//! border, so a picture that fits one window gives the same result tiled and whole.
+//! border, so a picture that fits one window gives the same result tiled and whole. Such a model can also shift the
+//! colours of whole tiles; each tile is then brought back to its input's colours first ([`TileRunner::tints_tiles`]).
 
 #![forbid(unsafe_code)]
 // No panic path in production code: malformed input reports an error (Craft house rules).
@@ -29,6 +30,7 @@
 mod dust;
 mod faces;
 mod sharpen;
+mod tint;
 
 pub use dust::{Cleaned, remove_dust};
 pub use faces::{FaceRestorer, ModelFaces, restore_faces};
@@ -104,6 +106,12 @@ pub trait TileRunner: Send + Sync {
     fn shrinks_to_real_detail(&self) -> bool {
         true
     }
+    /// Whether the model shifts the colours of a whole tile, by an amount that depends on what the tile shows. Each
+    /// tile is then brought back to its input's colours before it joins the others, detail finer than about 64 output
+    /// pixels kept as the model drew it. Without that, smooth areas show the tiles as rectangles of different tints.
+    fn tints_tiles(&self) -> bool {
+        false
+    }
     /// Starts `w × h` RGB8 pixels.
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String>;
 
@@ -171,6 +179,10 @@ impl TileRunner for WithOptions<'_> {
 
     fn shrinks_to_real_detail(&self) -> bool {
         self.runner.shrinks_to_real_detail()
+    }
+
+    fn tints_tiles(&self) -> bool {
+        self.runner.tints_tiles()
     }
 
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
@@ -337,6 +349,11 @@ impl TileRunner for ModelTiles {
         self.model != UpscaleModel::FineDetail
     }
 
+    /// The fine-detail model does, up to tens of levels on a plain, blurred background.
+    fn tints_tiles(&self) -> bool {
+        self.model == UpscaleModel::FineDetail
+    }
+
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
         self.start_with(rgb, w, h, &TileOptions::default())
     }
@@ -391,6 +408,10 @@ impl TileRunner for AtScale<'_> {
 
     fn shrinks_to_real_detail(&self) -> bool {
         self.runner.shrinks_to_real_detail()
+    }
+
+    fn tints_tiles(&self) -> bool {
+        self.runner.tints_tiles()
     }
 
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
@@ -709,10 +730,14 @@ fn run_pass(runner: &dyn TileRunner, pass: Pass<'_>, counter: &mut Counter<'_>, 
             return Err(EnhanceError::Cancelled);
         }
         let input = repixel_tiling::extract(rgb, w, h, 3, tile.input)?;
+        let tones = runner.tints_tiles().then(|| tint::Tones::of(&input, tile.input.w, tile.input.h, scale));
         let job = runner.start(input, tile.input.w, tile.input.h).map_err(EnhanceError::Model)?;
-        let (out, ow, oh) = finish(job, cancel)?;
+        let (mut out, ow, oh) = finish(job, cancel)?;
         if tile_scale(tile.input.w, tile.input.h, ow, oh)? != scale {
             return Err(EnhanceError::Model(format!("the model said {scale}× and gave {}×", ow / tile.input.w.max(1))));
+        }
+        if let Some(tones) = tones {
+            tones.restore(&mut out)?;
         }
         match blend.as_mut() {
             Some(blend) if windowed => blend.add_hann(tile, scale, (w, h), &out)?,

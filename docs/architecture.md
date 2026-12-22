@@ -71,6 +71,8 @@ their images.
    (`None`/`Down`/`Up`/`Mixed`), so a 6× request on a 4× model is shown as "4× AI + 1.5× resampling".
 3. **Tile** (L1/L3): cores of at most 512 px, each with the model's receptive radius (34 px) of real context, so
    the kept parts are exactly a whole-picture run's and need no blending; cancellation between tiles and during one.
+   Fine detail runs on fixed, overlapping windows instead; each one's output is brought back to its input's colours,
+   then blended ([design/kandinsky-imagesr.md](design/kandinsky-imagesr.md#tint)).
 4. **Infer** (shared AI layer): one client job per tile through `craft-ai-client` (an inline PNG each way),
    progress per tile. The engine runs the whole pipeline on its background worker, one job at a time.
 5. **Reconstruct and post-process** (L3): place the kept parts at the model's scale, resample to the target
