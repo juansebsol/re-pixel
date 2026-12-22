@@ -143,12 +143,12 @@ fn candle_cpu() -> repixel_upscale_candle::Device {
 }
 
 /// An install from before the graphics-card route left the tool on the processor route; installing again moves
-/// RePixel's choice to the card where a card answers (macOS), and the devices readout follows.
+/// RePixel's choice to the card where a card answers (an Apple-silicon Mac), and the devices readout follows.
 #[test]
 fn installing_again_moves_an_earlier_processor_choice_to_the_graphics_card() {
     let Some(pth) = checkpoint() else { return };
-    if !(cfg!(target_os = "macos") && repixel_upscale_burn::graphics_card_answers()) {
-        eprintln!("skipped: no graphics card answers here");
+    if !(cfg!(all(target_os = "macos", target_arch = "aarch64")) && repixel_upscale_burn::graphics_card_answers()) {
+        eprintln!("skipped: the graphics-card route is preferred only on an Apple-silicon Mac with a card that answers");
         return;
     }
     let dir = tempfile::tempdir().unwrap();

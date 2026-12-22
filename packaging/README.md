@@ -6,7 +6,7 @@ workflow collects. The app's code is the same on every system; only what is here
 
 | System | Folder | Run on | Makes |
 |---|---|---|---|
-| macOS (Apple silicon) | [macos/](macos/) | a Mac | `RePixel.app` and `RePixel-<version>-<arch>.dmg` |
+| macOS (Apple silicon, Intel) | [macos/](macos/) | a Mac, or GitHub's Intel Mac for Intel ([packages.yml](../.github/workflows/packages.yml)) | `RePixel.app` and `RePixel-<version>-<arch>.dmg` |
 | Windows (x64, ARM64) | [windows/](windows/) | Windows, or GitHub's Windows runners ([packages.yml](../.github/workflows/packages.yml)) | `RePixel-<version>-windows-<arch>.msi` and `…-portable.zip` |
 | Linux (x86_64, aarch64) | [linux/](linux/) | Linux, or GitHub's Ubuntu 22.04 runners ([packages.yml](../.github/workflows/packages.yml)) | `RePixel-<version>-linux-<arch>.tar.gz`, `.deb` and `.rpm` |
 
@@ -14,6 +14,19 @@ workflow collects. The app's code is the same on every system; only what is here
 
 `packaging/macos/package.sh` builds for this Mac's processor. It signs ad hoc, or with `REPIXEL_SIGN_IDENTITY` when
 there is a Developer ID certificate. Notarising is not done.
+
+- **Another processor:** `REPIXEL_MAC_ARCH=x86_64` builds for Intel Macs, `arm64` for Apple silicon, from either
+  kind of Mac (the script adds the Rust target with rustup); `universal` builds both and joins them with `lipo` into
+  one app, `RePixel-<version>-universal.dmg`. The two are different builds, not one build twice: an Intel Mac has no
+  Apple-silicon Metal routes (Candle runs on the processor with Accelerate, Burn uses WGSL shaders), and Fine detail is
+  refused there unless `REPIXEL_FINE_DETAIL_ON_INTEL_MAC=1` ([hardware-support.md](../docs/hardware-support.md#intel-macs)).
+- **The CLI:** `REPIXEL_CLI=1` puts `repixel-cli` in the app, at `RePixel.app/Contents/MacOS/repixel-cli`.
+- **Which macOS:** the programs are linked for macOS 11 (`MACOSX_DEPLOYMENT_TARGET`, also the app's
+  `LSMinimumSystemVersion`), the oldest the app declares.
+- **On GitHub:** [packages.yml](../.github/workflows/packages.yml) builds the Intel disk image on `macos-15-intel`,
+  GitHub's last Intel Mac image (kept until autumn 2027), checks the programs are x86_64 and that the CLI starts, and
+  puts the disk image in the draft release with the others. GitHub's Mac has no graphics card RePixel uses, so no model
+  runs there; the Intel build has not run a model on a real Intel Mac yet.
 
 ## Windows
 
@@ -66,14 +79,14 @@ graphics card, an NVIDIA RTX 3070, where every model ran, Fine detail included
    ([packages.yml](../.github/workflows/packages.yml)). It puts them in a draft release, "RePixel v<version>", with
    GitHub's generated notes and `SHA256SUMS.txt` for those files. This takes about 40 minutes. If the tag does not
    match the version in `Cargo.toml`, the run fails before the draft.
-3. Meanwhile, build the disk image on the Mac: `packaging/macos/package.sh` writes
-   `dist/release/RePixel-<version>-arm64.dmg`.
+3. Meanwhile, build the Apple-silicon disk image on the Mac: `packaging/macos/package.sh` writes
+   `dist/release/RePixel-<version>-arm64.dmg`. The Intel one (`…-x86_64.dmg`) is built by the run.
 4. When the draft is there, add the disk image and your notes, and publish:
 
    ```bash
    gh release upload v<version> dist/release/RePixel-<version>-arm64.dmg && gh release edit v<version> --notes-file <notes> --draft=false
    ```
 
-`SHA256SUMS.txt` covers the files GitHub built; the disk image is not in it. The run never changes a release that is
+`SHA256SUMS.txt` covers the files GitHub built, the Intel disk image among them; the Apple-silicon disk image is not in it. The run never changes a release that is
 already published. A draft that is still unpublished is updated when the run is repeated, and the disk image added to it
 is kept.

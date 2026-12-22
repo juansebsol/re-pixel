@@ -1154,7 +1154,13 @@ fn overview(ui: &mut Ui, tr: &Tr, bytes: u64, files: &[repixel_engine::FileTerms
         check_row(ui, icon, tr.t("Memory"), Some(tr.t("Needs {} GB").replace("{}", &wanted.to_string())), memory);
         if let Some(tile) = needs.seconds_per_tile {
             let speed = tr.t("About {} per 1024-pixel square").replace("{}", &crate::panels::duration_text(tr, tile));
-            let mut on = if cfg!(target_os = "macos") { tr.t("Measured on an Apple M4") } else { tr.t("Measured on an RTX 3070") };
+            let mut on = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                tr.t("Measured on an Apple M4")
+            } else if cfg!(target_os = "macos") {
+                tr.t("Measured on an Apple M4; an Intel Mac takes much longer")
+            } else {
+                tr.t("Measured on an RTX 3070")
+            };
             if let Some(setup) = needs.setup_seconds {
                 on.push_str(&tr.t("; the first run takes {} more").replace("{}", &crate::panels::duration_text(tr, setup)));
             }

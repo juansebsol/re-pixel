@@ -32,6 +32,7 @@ Desired targets:
 | Platform | Inference goal | Upstream engine facts (2026-11-24) |
 |---|---|---|
 | macOS Apple Silicon | Metal | **verified**: Burn on wgpu with Metal shaders (preferred); Candle Metal with the CPU (fallback) |
+| macOS Intel (Intel or AMD graphics) | Metal, through WGSL | built (`x86_64-apple-darwin`), not run on a real Intel Mac: Burn on wgpu with WGSL shaders translated to Metal; Candle on the CPU with Accelerate ([below](#intel-macs)) |
 | Windows / Linux NVIDIA | CUDA or wgpu | Windows, one RTX 3070 (2026-12-09): Photo, Web photo, Text, Compression repair, Faces and Fine detail ran through Burn on Vulkan (Fine detail measured below, the others not benchmarked); General and Art run on the processor there. Linux: no model run on a graphics card yet. No CUDA build in any Craft engine |
 | Windows / Linux AMD, Intel | wgpu | RePixel's Burn route builds for wgpu (Vulkan/DX12) but has not run there |
 | Any | CPU baseline | Candle CPU (RePixel's runner, alone when there is no GPU; verified on macOS only); rten (SIMD), Burn ndarray |
@@ -42,6 +43,30 @@ panel and the status bar name its devices ("Metal GPU", or the Candle route's "M
 Candle route, `REPIXEL_DEVICES=cpu`, `gpu` or `both` overrides the devices, for measuring and diagnosing. The status bar names the model,
 not the devices; a diagnostics view showing the devices actually used, the precision and any fallback is still to
 come. CPU inference is never presented as GPU acceleration.
+
+## Intel Macs
+
+An Intel Mac gets its own build, `x86_64-apple-darwin` (packaging: `REPIXEL_MAC_ARCH=x86_64
+packaging/macos/package.sh`, or GitHub's `macos-15-intel` runner in [packages.yml](../.github/workflows/packages.yml)).
+Its graphics are Intel (Iris, UHD) or AMD (Radeon Pro), reached through Metal, and its memory is not shared with an AMD
+card. What differs from Apple silicon, and why:
+
+| | Apple silicon | Intel Mac |
+|---|---|---|
+| Candle route (General, Art) | Metal GPU + CPU with Accelerate | CPU with Accelerate: Candle's Metal kernels are written and measured for Apple silicon |
+| Burn route (Photo, Web photo, Text, Compression repair, Faces) | native Metal shaders, preferred for General and Art | WGSL shaders wgpu translates to Metal; registered for General and Art but not preferred until measured, as on Windows |
+| Fine detail | offered with 16 GB of memory; transformer on Candle | refused unless `REPIXEL_FINE_DETAIL_ON_INTEL_MAC=1`; then transformer on Burn, taking turns with the VAE as on a PC, and still 16 GB of memory |
+
+- **Why WGSL, not Burn's native Metal shaders:** cubecl (Burn's runtime) emits native Metal shaders only for devices of
+  the Metal 3 family, and some Intel Macs' graphics are in it. Those shaders use SIMD-group matrices and bf16, which
+  Apple's graphics have and Intel and AMD graphics are not known to, so the Intel build leaves Burn's `metal` feature
+  off and every Intel Mac runs the same portable shaders. On an Apple M4 that route was 17 µs per pixel against 2 µs
+  native (above); an Intel Mac's figure is not measured.
+- **Why the processor for Candle:** on an Apple M4 Candle's CPU route with Accelerate was already twice as fast as its
+  Metal route (above), and Accelerate runs on Intel processors too.
+- **Speed and window:** not measured. GitHub's Intel Mac builds the app and runs `repixel-cli`, but has no graphics
+  card RePixel uses. Measurements from a real Intel Mac belong here.
+- The interface's Fine detail estimate is Apple M4 timing, and says an Intel Mac takes much longer.
 
 ## Measured speed (2026-11-24, Apple M4, `realesr-general-x4v3`, float32)
 

@@ -48,7 +48,8 @@ impl ModelRunner for SrvggRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        // Apple silicon's graphics through Metal; on an Intel Mac this route runs on the processor (its Cargo.toml).
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
@@ -63,9 +64,10 @@ impl ModelRunner for SrvggRunner {
     }
 }
 
-/// The GPU when there is one (Metal on macOS), else the processor.
+/// The GPU when there is one (Metal on Apple silicon), else the processor. An Intel Mac uses the processor, with
+/// Accelerate: Candle's Metal kernels are not built there.
 pub fn device() -> Device {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Ok(d) = Device::new_metal(0) {
         return d;
     }

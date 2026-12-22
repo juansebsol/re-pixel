@@ -26,14 +26,22 @@ const PC_MEMORY_SEEN: u64 = 15 << 30;
 const CARD_MEMORY_SEEN: u64 = FINE_DETAIL_MIN_CARD_MEMORY - (512 << 20);
 /// Why Fine detail is refused on a system it has not been tested on.
 const NOT_TESTED: &str = "Fine detail runs on a Mac and on Windows PCs for now. On Linux it comes once it has been tested there.";
+/// Why Fine detail is refused on an Intel Mac unless the person asks for it ([`INTEL_MAC_OPT_IN`]).
+const NOT_TESTED_INTEL_MAC: &str = "Fine detail has not been tested on Intel Macs, where it runs without Apple silicon's graphics and is much \
+     slower. To try it anyway, at your own risk, start RePixel with REPIXEL_FINE_DETAIL_ON_INTEL_MAC=1.";
+/// The environment variable that offers Fine detail on an Intel Mac, set to `1`: untested there, so asked for on purpose.
+pub const INTEL_MAC_OPT_IN: &str = "REPIXEL_FINE_DETAIL_ON_INTEL_MAC";
 /// Free disk kept beyond what an install writes, so the disk is never filled to the last byte.
 pub(crate) const DISK_MARGIN: u64 = 512 << 20;
 
 /// The systems Fine detail is judged for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum System {
-    /// A Mac: its graphics card shares the computer's memory.
+    /// A Mac with Apple silicon: its graphics card shares the computer's memory.
     Mac,
+    /// A Mac with an Intel processor: its Intel or AMD graphics run the model's Burn route, untested, so Fine detail is
+    /// offered only when the person asks for it ([`INTEL_MAC_OPT_IN`]).
+    IntelMac,
     /// A Windows PC: its graphics card has memory of its own, which the model needs as well as the PC's.
     Windows,
     /// Anything else (Linux): not offered until it has been tested there (docs/design/windows-linux.md).
@@ -42,8 +50,10 @@ pub(crate) enum System {
 
 impl System {
     /// The system RePixel was built for.
-    pub(crate) const HERE: System = if cfg!(target_os = "macos") {
+    pub(crate) const HERE: System = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         System::Mac
+    } else if cfg!(target_os = "macos") {
+        System::IntelMac
     } else if cfg!(windows) {
         System::Windows
     } else {
@@ -108,7 +118,7 @@ fn gb(bytes: u64) -> String {
 /// it does not.
 pub(crate) fn fine_detail_fits(computer: &Computer, free: Option<u64>, writes: u64) -> Result<(), String> {
     fine_detail_offered(computer)?;
-    if computer.system == System::Mac
+    if matches!(computer.system, System::Mac | System::IntelMac)
         && let Some(memory) = computer.memory.filter(|m| *m < FINE_DETAIL_MIN_MEMORY)
     {
         return Err(format!("Fine detail needs a Mac with at least {} GB of memory; this one has {}.", FINE_DETAIL_MIN_MEMORY >> 30, gb_memory(memory)));
@@ -120,7 +130,8 @@ pub(crate) fn fine_detail_fits(computer: &Computer, free: Option<u64>, writes: u
     Ok(())
 }
 
-/// Whether Fine detail is offered on `computer` at all: on any Mac; on a Windows PC whose graphics card has at least
+/// Whether Fine detail is offered on `computer` at all: on any Mac with Apple silicon; on an Intel Mac when the person
+/// set [`INTEL_MAC_OPT_IN`] to `1`; on a Windows PC whose graphics card has at least
 /// [`FINE_DETAIL_MIN_CARD_MEMORY`] of its own (or whose card's memory could not be read, once the person accepted it at
 /// their own risk) and whose memory is at least [`FINE_DETAIL_MIN_MEMORY`]; nowhere else. Installing and running both
 /// ask, so a tool found in the shared store (one carried over from another computer, say) does not run where it is not
@@ -128,6 +139,7 @@ pub(crate) fn fine_detail_fits(computer: &Computer, free: Option<u64>, writes: u
 pub(crate) fn fine_detail_offered(computer: &Computer) -> Result<(), String> {
     match computer.system {
         System::Mac => Ok(()),
+        System::IntelMac => intel_mac_offered(std::env::var(INTEL_MAC_OPT_IN).is_ok_and(|v| v.trim() == "1")),
         System::Other => Err(NOT_TESTED.to_owned()),
         System::Windows => {
             // What is known to fall short first: no acceptance lifts it.
@@ -158,6 +170,11 @@ pub(crate) fn fine_detail_offered(computer: &Computer) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Whether Fine detail is offered on an Intel Mac: only when the person asked for it.
+fn intel_mac_offered(opted_in: bool) -> Result<(), String> {
+    if opted_in { Ok(()) } else { Err(NOT_TESTED_INTEL_MAC.to_owned()) }
 }
 
 /// Memory as it is sold: binary gigabytes, whole, to the nearest (Windows shows a 16 GB PC a little less).
@@ -254,6 +271,15 @@ mod tests {
         let short = fine_detail_room(&mac(enough), Some(12_000_000_000), 12_000_000_000);
         assert!(short.refusal.is_some() && short.disk > 12_000_000_000, "the room reports the refusal and the margin it needs");
         assert!(short.card_memory.is_none() && short.card_here.is_none(), "a Mac's card shares its memory");
+    }
+
+    #[test]
+    fn an_intel_mac_is_offered_fine_detail_only_when_asked_and_the_refusal_says_how() {
+        assert!(intel_mac_offered(false).is_err_and(|why| why.contains(INTEL_MAC_OPT_IN)), "the refusal names the variable to set");
+        assert!(intel_mac_offered(true).is_ok());
+        // Asked for or not, an Intel Mac's memory is judged as an Apple-silicon Mac's is.
+        let small = Computer { system: System::IntelMac, memory: Some(FINE_DETAIL_MIN_MEMORY / 2), card: None, card_accepted: false };
+        assert!(fine_detail_fits(&small, Some(u64::MAX), 0).is_err(), "an 8 GB Intel Mac");
     }
 
     #[test]

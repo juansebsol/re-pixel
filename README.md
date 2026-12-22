@@ -72,6 +72,7 @@ Get the latest version from [Releases](https://github.com/juansebsol/re-pixel/re
 | System | Files | |
 |---|---|---|
 | macOS, Apple silicon | `.dmg` | Open it and drag RePixel to Applications. |
+| macOS, Intel (preview) | `-x86_64.dmg` | The same; for Macs with an Intel processor, macOS 11 or later. |
 | Windows x64, ARM64 (preview) | `.msi`, `-portable.zip` | Installs for the current user, no administrator needed. The `.zip` runs without installing. |
 | Linux x86_64, aarch64 (preview) | `.deb`, `.rpm`, `.tar.gz` | Needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or later. |
 
@@ -83,6 +84,7 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 | | Upscaling models | Fine detail |
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
+| **macOS on Intel** (preview) | macOS 11 or later; Metal graphics (Intel or AMD) for most models. Not yet measured | Not offered: untested ([below](#macs-with-an-intel-processor)) |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM |
 | **Linux** (preview) | Available; not yet measured | Not yet available. Verified in a community test on an AMD Radeon RX 7900 XT |
 
@@ -101,9 +103,25 @@ RePixel checks all of this before downloading Fine detail and tells you what is 
 
 Full measurements and notes: [docs/hardware-support.md](docs/hardware-support.md).
 
+### Macs with an Intel processor
+
+An Intel Mac (a MacBook Pro from 2016–2020, say) gets its own build. Apple silicon's fast routes are not in it, so it
+runs every model a way that works on its hardware:
+
+- **General and Art** run on the processor, with Apple's Accelerate.
+- **Photo, Web photo, Text, Compression repair and Faces** run on the graphics card (Intel Iris or UHD, or AMD
+  Radeon) through Metal, with portable shaders. Slower than on Apple silicon, and not measured yet.
+- **Fine detail** is not offered: it has not been tested on an Intel Mac and would be very slow there. To try it
+  anyway, at your own risk and with at least 16 GB of memory, start RePixel with
+  `REPIXEL_FINE_DETAIL_ON_INTEL_MAC=1`.
+
+To build it yourself on an Intel Mac: `REPIXEL_MAC_ARCH=x86_64 packaging/macos/package.sh`
+([packaging](packaging/README.md#macos)).
+
 ## Command line
 
-`repixel-cli` comes with the Windows and Linux packages; on a Mac, build it from source.
+`repixel-cli` comes with the Windows and Linux packages and inside the Intel Mac app
+(`RePixel.app/Contents/MacOS/repixel-cli`); on an Apple-silicon Mac, build it from source.
 
 ```bash
 repixel-cli models download general                     # install a model

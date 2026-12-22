@@ -28,11 +28,11 @@ fn gpu() -> bool {
     answers
 }
 
-/// Whether Candle reaches the graphics card: through Metal, on a Mac only.
+/// Whether Candle reaches the graphics card: through Metal, on an Apple-silicon Mac only.
 fn candle() -> bool {
-    let mac = cfg!(target_os = "macos");
+    let mac = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     if !mac {
-        eprintln!("skipped: Candle reaches a graphics card only on a Mac");
+        eprintln!("skipped: Candle reaches a graphics card only on an Apple-silicon Mac");
     }
     mac
 }
@@ -482,9 +482,12 @@ fn the_real_model_matches_the_publishers_pipeline() {
         return;
     }
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/reference");
-    // One engine at a time: each holds about 9 GB. Candle reaches a graphics card only on a Mac.
-    let engines: &[TransformerEngine] =
-        if cfg!(target_os = "macos") { &[TransformerEngine::Candle, TransformerEngine::Burn] } else { &[TransformerEngine::Burn] };
+    // One engine at a time: each holds about 9 GB. Candle reaches a graphics card only on an Apple-silicon Mac.
+    let engines: &[TransformerEngine] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &[TransformerEngine::Candle, TransformerEngine::Burn]
+    } else {
+        &[TransformerEngine::Burn]
+    };
     for &engine in engines {
         let model = LoadedDiffusion::load_on(&weights, true, engine).unwrap();
         let bar = if model.computes_in_bf16() { MIN_PSNR } else { MIN_PSNR_F32 };

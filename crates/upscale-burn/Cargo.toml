@@ -28,7 +28,9 @@ craft-ai-features = { workspace = true }
 safetensors = "0.6"
 thiserror = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+# Native Metal shaders on Apple silicon only. An Intel Mac's graphics (Intel or AMD) run the WGSL shaders wgpu
+# translates to Metal: Burn's native ones assume Apple-silicon features such as SIMD-group matrices.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu", "autotune", "fusion", "metal"] }
 
 [dev-dependencies]

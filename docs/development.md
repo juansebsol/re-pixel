@@ -40,8 +40,13 @@ The first build compiles the Craft framework and takes several minutes; later bu
   libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev
   libfreetype-dev libgl1-mesa-dev libdbus-1-dev`. The `.deb` and `.rpm` also need nfpm (MIT); packages meant for others
   are built on Ubuntu 22.04, so they run on glibc 2.35 and newer.
+- **Intel Macs:** the same code, built for `x86_64-apple-darwin`; the Metal features of Candle and Burn are turned on
+  for Apple silicon only, in each runner's `Cargo.toml`, and the code tells the two apart with
+  `cfg!(all(target_os = "macos", target_arch = "aarch64"))`. From an Apple-silicon Mac,
+  `rustup target add x86_64-apple-darwin` and `cargo clippy --target x86_64-apple-darwin --workspace` check that
+  build; `REPIXEL_MAC_ARCH=x86_64 packaging/macos/package.sh` packages it ([packaging/](../packaging/README.md#macos)).
 - **CI:** [ci.yml](../.github/workflows/ci.yml) runs `cargo xtask ci` on Linux, Windows and macOS.
-  [packages.yml](../.github/workflows/packages.yml) builds the Windows and Linux packages, installs and runs each,
+  [packages.yml](../.github/workflows/packages.yml) builds the Windows, Linux and Intel Mac packages, installs and runs each,
   and keeps them as downloads of the run; on a `v*` tag it also puts them in a draft release. It runs on pull
   requests that touch packaging, on `v*` tags, or by hand (Actions › Installers › Run workflow).
 
@@ -63,11 +68,11 @@ memory only, which is what to use for experiments and automated runs.
   session, so experiments never touch the real shared store. `repixel-cli --ai-store FILE` does the same for one
   store file. The models folder people choose (Preferences → Models, `repixel-cli models folder`) is kept in that
   store, so an isolated session has its own; with none chosen, models go into `models` beside the store.
-- Two routes run the model: Burn on the graphics card (preferred on macOS) and Candle on the processor. `repixel-cli
+- Two routes run the model: Burn on the graphics card (preferred on an Apple-silicon Mac) and Candle on the processor. `repixel-cli
   models status` says which one RePixel uses. Installing the model again moves an earlier processor-route install to
   the graphics card. `REPIXEL_DEVICES=cpu`, `gpu` or `both` chooses the devices of the Candle route, for measuring
   and diagnosing ([hardware-support.md](hardware-support.md)).
-- Fine detail's transformer runs on Candle (Metal) on a Mac and on Burn elsewhere, from the same 8-bit weights
+- Fine detail's transformer runs on Candle (Metal) on an Apple-silicon Mac and on Burn elsewhere, an Intel Mac included, from the same 8-bit weights
   ([design/fine-detail-on-burn.md](design/fine-detail-on-burn.md)). `REPIXEL_FINE_DETAIL_ENGINE=burn` or `candle`
   picks the engine, to compare the two; the app and `repixel-cli` both read it.
 - The graphics-card route measures its kernels the first time it meets a tile size in a run (autotune, a few

@@ -637,7 +637,13 @@ fn fine_detail_sets_its_new_detail_by_keyboard_shows_its_time_first_and_says_its
     let fine = fixture.by_label("Fine detail").expect("the model is in the list");
     fixture.click(&fine).settle();
     let shown = texts(&fixture);
-    let typical = if cfg!(target_os = "macos") { "typical on an Apple M4" } else { "typical on an RTX 3070" };
+    let typical = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "typical on an Apple M4"
+    } else if cfg!(target_os = "macos") {
+        "an Intel Mac takes much longer"
+    } else {
+        "typical on an RTX 3070"
+    };
     assert!(shown.iter().any(|t| t.starts_with("About") && t.contains(typical)), "its time before it runs: {shown:?}");
     // The strength is a named slider that the arrow keys move a level a press.
     let level = |app: &Shared| app.borrow().as_ref().map(|a| a.engine().state().current().creativity).unwrap();

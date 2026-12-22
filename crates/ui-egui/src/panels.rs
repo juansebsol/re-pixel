@@ -104,7 +104,8 @@ fn model_use(model: UpscaleModel) -> &'static str {
         UpscaleModel::WebPhoto => "Photos shrunk or recompressed for the web",
         UpscaleModel::Art => "Drawings, anime and cartoons",
         UpscaleModel::Text => "Screenshots, scans and text",
-        UpscaleModel::FineDetail if cfg!(target_os = "macos") => "Draws new detail; slow, needs 16 GB of memory",
+        UpscaleModel::FineDetail if cfg!(all(target_os = "macos", target_arch = "aarch64")) => "Draws new detail; slow, needs 16 GB of memory",
+        UpscaleModel::FineDetail if cfg!(target_os = "macos") => "Draws new detail; untested on Intel Macs, very slow there",
         UpscaleModel::FineDetail => "Draws new detail; slow, needs an 8 GB graphics card and 16 GB of memory",
     }
 }
@@ -255,8 +256,10 @@ fn estimate_line(tr: &crate::tr::Tr, outcome: &Outcome) -> Option<String> {
     let count = if *tiles == 1 { tr.t("1 tile") } else { format!("{tiles} {}", tr.t("tiles")) };
     let how = if *measured {
         tr.t("measured on this computer")
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         tr.t("typical on an Apple M4")
+    } else if cfg!(target_os = "macos") {
+        tr.t("on an Apple M4; an Intel Mac takes much longer")
     } else {
         tr.t("typical on an RTX 3070")
     };

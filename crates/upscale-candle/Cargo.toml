@@ -19,12 +19,18 @@ craft-ai-engine = { workspace = true }
 craft-ai-features = { workspace = true }
 thiserror = { workspace = true }
 
-# Metal on macOS, as the shared Candle engine (craft-ai-engine-candle) builds it, and Apple's Accelerate for the
+# Metal on Apple silicon, as the shared Candle engine (craft-ai-engine-candle) builds it, and Apple's Accelerate for the
 # processor's matrix work (about 30% faster there than Candle's own; accelerate-src is MIT OR Apache-2.0 and links the
 # system framework).
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 candle-core = { version = "=0.11.1", default-features = false, features = ["metal", "accelerate"] }
 candle-nn = { version = "=0.11.1", default-features = false, features = ["metal", "accelerate"] }
+
+# On an Intel Mac, Accelerate only: Candle's Metal kernels are written and measured for Apple silicon, and on Intel and
+# AMD graphics they are not known to work, so this route runs on the processor there (docs/hardware-support.md).
+[target.'cfg(all(target_os = "macos", not(target_arch = "aarch64")))'.dependencies]
+candle-core = { version = "=0.11.1", default-features = false, features = ["accelerate"] }
+candle-nn = { version = "=0.11.1", default-features = false, features = ["accelerate"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

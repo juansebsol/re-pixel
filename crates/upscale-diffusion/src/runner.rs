@@ -154,21 +154,22 @@ fn memory_for(transformer: &Path, turns: Turns) -> Option<u64> {
 /// The engine that runs the transformer. The VAE runs on Burn either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformerEngine {
-    /// Candle's Metal kernels: the engine on a Mac.
+    /// Candle's Metal kernels: the engine on an Apple-silicon Mac.
     Candle,
-    /// Burn, on any graphics card its wgpu route reaches: the engine on Windows and Linux.
+    /// Burn, on any graphics card its wgpu route reaches: the engine on Windows, Linux and Intel Macs.
     Burn,
 }
 
 impl TransformerEngine {
-    /// The engine for this computer: Candle on a Mac, where it is a little faster than Burn with the same picture
-    /// (docs/design/fine-detail-on-burn.md); Burn elsewhere, where Candle reaches no graphics card without NVIDIA's
-    /// libraries. `REPIXEL_FINE_DETAIL_ENGINE` set to `burn` or `candle` overrides it, for comparing the two.
+    /// The engine for this computer: Candle on an Apple-silicon Mac, where it is a little faster than Burn with the same
+    /// picture (docs/design/fine-detail-on-burn.md); Burn elsewhere, where Candle reaches no graphics card without
+    /// NVIDIA's libraries (an Intel Mac builds Candle without Metal). `REPIXEL_FINE_DETAIL_ENGINE` set to `burn` or
+    /// `candle` overrides it, for comparing the two.
     pub fn from_env() -> TransformerEngine {
         match std::env::var("REPIXEL_FINE_DETAIL_ENGINE").as_deref() {
             Ok("burn") => TransformerEngine::Burn,
             Ok("candle") => TransformerEngine::Candle,
-            _ if cfg!(target_os = "macos") => TransformerEngine::Candle,
+            _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => TransformerEngine::Candle,
             _ => TransformerEngine::Burn,
         }
     }
@@ -192,9 +193,10 @@ pub enum Turns {
 }
 
 impl Turns {
-    /// Off on a Mac, on elsewhere: a graphics card there has memory of its own.
+    /// Off on an Apple-silicon Mac, on elsewhere: a graphics card there has memory of its own (an Intel Mac's AMD card
+    /// has 4 or 8 GB), and where it shares the computer's memory, taking turns costs a copy per tile, not a failure.
     pub fn for_this_computer() -> Turns {
-        if cfg!(target_os = "macos") { Turns::Off } else { Turns::On }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Turns::Off } else { Turns::On }
     }
 }
 
@@ -248,9 +250,10 @@ impl ModelRunner for DiffusionRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        // Apple silicon on a Mac. Elsewhere none is named, as for RePixel's other Burn runners: wgpu runs on whichever
-        // card answers, and RePixel checks that card's own memory before it offers Fine detail (repixel-inference).
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        // Apple silicon on such a Mac. Elsewhere (an Intel Mac too) none is named, as for RePixel's other Burn runners:
+        // wgpu runs on whichever card answers, and RePixel checks that card's own memory before it offers Fine detail
+        // (repixel-inference).
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
@@ -324,9 +327,10 @@ impl LoadedDiffusion {
         // Every header is checked before anything reaches a graphics card.
         let mut transformer_weights = Weights::open(transformer).map_err(|e| not_this_model(&e))?;
         let mut vae_weights = Weights::open(&vae_path).map_err(|e| not_this_model(&e))?;
-        // Off the Mac the transformer runs on Burn: Candle reaches a graphics card here through Metal only.
-        if engine == TransformerEngine::Candle && !cfg!(target_os = "macos") {
-            return Err(AiError::unsupported("Candle reaches only a Mac's graphics card; elsewhere this model runs on Burn."));
+        // Off an Apple-silicon Mac the transformer runs on Burn: Candle reaches a graphics card through Metal only, and
+        // is built with Metal on Apple silicon only.
+        if engine == TransformerEngine::Candle && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err(AiError::unsupported("Candle reaches only an Apple-silicon Mac's graphics card; elsewhere this model runs on Burn."));
         }
         let no_card = || AiError::unsupported("No graphics card answered, so this model cannot run here.");
         let candle = match engine {

@@ -5,8 +5,10 @@ name: Installers
 #     test-installed and the installed repixel-cli run. Unsigned until signing is set up.
 #   - Linux, x86_64 and aarch64, built on Ubuntu 22.04 (packaging/linux/package.sh): the .tar.gz, .deb and .rpm; the
 #     .deb is installed with apt and the .rpm on Fedora in a container, the installed repixel-cli run, and both removed.
+#   - macOS on Intel, built on GitHub's last Intel Mac image (packaging/macos/package.sh): the disk image, with
+#     repixel-cli inside the app, which is run. GitHub keeps that image until autumn 2027.
 # All are kept as downloads of the run. On a version tag (v*) they also go into a draft GitHub release for that
-# version, with the shared draft-release action; the Mac disk image is built on a Mac and added to the draft by hand
+# version, with the shared draft-release action; the Apple-silicon disk image is built on a Mac and added to the draft by hand
 # (packaging/README.md, Releasing). It uses the Craft suite's shared actions; the suite's shared release workflow runs
 # the same scripts and can take this over later (docs/design/windows-linux.md).
 
@@ -18,6 +20,7 @@ on:
     paths:
       - packaging/windows/**
       - packaging/linux/**
+      - packaging/macos/**
       - apps/repixel/build.rs
       - assets/app-icon/repixel.ico
       - assets/app-icon/hicolor/**
@@ -164,11 +167,70 @@ jobs:
           path: dist/release/*
           if-no-files-found: error
 
+  macos-intel:
+    name: macOS x86_64 (Intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: x86_64-apple-darwin
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: package-macos-x86_64
+          cache-on-failure: "true"
+      - name: Build the app and the disk image
+        env:
+          REPIXEL_MAC_ARCH: x86_64
+          REPIXEL_CLI: "1"
+        run: packaging/macos/package.sh
+      # GitHub's Mac has no graphics card RePixel uses, so this checks the programs are Intel ones and start, not a model.
+      - name: Check the app is built for Intel and its CLI runs
+        run: |
+          archs="$(lipo -archs dist/release/RePixel.app/Contents/MacOS/repixel)"
+          if [ "$archs" != "x86_64" ]; then
+            echo "::error::RePixel.app holds $archs, not x86_64."
+            exit 1
+          fi
+          dist/release/RePixel.app/Contents/MacOS/repixel-cli commands >/dev/null
+          codesign --verify --strict dist/release/RePixel.app
+      - name: Check the version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ ! -f "dist/release/RePixel-${TAG#v}-x86_64.dmg" ]; then
+            echo "::error::The tag $TAG does not match the version in Cargo.toml: no RePixel-${TAG#v}-x86_64.dmg was built."
+            exit 1
+          fi
+      # Only the disk image goes to the release; RePixel.app is inside it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-x86_64
+          path: dist/release/*.dmg
+          if-no-files-found: error
+
   release:
     name: Draft GitHub release
     # Only for a version tag, and only once every package is built and test-installed.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows, linux, macos-intel]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

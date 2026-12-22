@@ -160,7 +160,7 @@ impl ModelRunner for GfpganBurnRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
@@ -216,7 +216,7 @@ impl ModelRunner for PlksrBurnRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
@@ -247,7 +247,7 @@ impl ModelRunner for RrdbBurnRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
@@ -279,7 +279,7 @@ impl ModelRunner for DatBurnRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
@@ -304,8 +304,9 @@ impl ModelRunner for SrvggBurnRunner {
     }
 
     fn accelerators(&self) -> &[GpuVendor] {
-        // Measured on Apple Silicon only; other cards wgpu reaches are not claimed until they are measured.
-        if cfg!(target_os = "macos") { &[GpuVendor::Apple] } else { &[] }
+        // Measured on Apple Silicon only; other cards wgpu reaches (an Intel Mac's Intel or AMD graphics too) are not
+        // claimed until they are measured.
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) { &[GpuVendor::Apple] } else { &[] }
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
