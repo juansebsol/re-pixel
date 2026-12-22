@@ -530,7 +530,9 @@ mod tests {
 
     #[test]
     fn a_q4_0_block_reaches_burn_with_its_values_and_scale() {
-        if !crate::graphics_card_answers() {
+        // The scales are f16, which some cards' shaders do not have (the software card of GitHub's Windows runners).
+        if !crate::graphics_card_answers() || !Device::default().supports_dtype(FloatDType::F16) {
+            eprintln!("skipped: no graphics card with f16 answered");
             return;
         }
         // Two blocks: value i of the first is (i mod 16) − 8 at scale 0.5, and the second counts down at −2.
