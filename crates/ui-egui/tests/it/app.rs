@@ -573,19 +573,46 @@ fn the_panel_chooses_the_model_and_the_real_detail() {
 }
 
 #[test]
-fn a_model_that_is_not_installed_downloads_in_one_click() {
+fn a_model_that_is_not_installed_says_what_it_is_before_its_download() {
     let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
     let _picture = open_an_image(&mut fixture, &app);
     let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Download Web photo")));
     let label = shown.iter().find(|s| s.starts_with("Download Web photo")).cloned().expect("the model that is not installed offers its download");
-    assert!(label.ends_with("MB)"), "the button says how much it fetches: {label}");
+    assert!(label.ends_with("MB)\u{2026}"), "the button says how much it fetches and that a window comes first: {label}");
     assert!(!shown.iter().any(|t| t.starts_with("Download General")), "an installed model offers none: {shown:?}");
     let button = fixture.by_label(&label).expect("the download is a button");
     fixture.click(&button).settle();
-    assert!(!texts(&fixture).iter().any(|t| t == "I accept these terms for my own use"), "no terms to accept: one click");
-    // Without the shared AI layer (this test's engine) the download is refused, and the window says why.
+    // The window names the model and its maker; its licence and training are a click away, and nothing has started.
+    let shown = texts(&fixture);
+    assert!(shown.iter().any(|t| t == "4xNomosWebPhoto RealPLKSR") && shown.iter().any(|t| t == "by Philip Hofmann"), "the model and its maker: {shown:?}");
+    assert!(!shown.iter().any(|t| t == "I accept these terms for my own use"), "its terms need no acceptance: {shown:?}");
+    assert!(app.borrow().as_ref().is_some_and(|a| a.last_error().is_none() && a.engine().state().jobs.is_empty()), "nothing started");
+    let details = fixture.by_label("Model details").expect("the window has a Model details tab");
+    fixture.click(&details).settle();
+    let shown = texts(&fixture);
+    assert!(shown.iter().any(|t| t == "CC-BY-4.0") && shown.iter().any(|t| t.contains("Nomos-v2")), "its licence and training: {shown:?}");
+    // Without the shared AI layer (this test's engine) the confirmed download is refused, and the window says why.
+    let download = fixture.by_label("Download").expect("the window has a Download button");
+    fixture.click(&download).settle();
     let error = app.borrow().as_ref().and_then(|a| a.last_error().map(str::to_owned));
     assert!(error.is_some_and(|e| e.contains("not available")), "the download was asked for");
+}
+
+#[test]
+fn with_the_general_model_installed_the_denoise_download_names_only_the_file_it_still_needs() {
+    let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
+    let _picture = open_an_image(&mut fixture, &app);
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Adjustments"));
+    open_section(&mut fixture, "Adjustments");
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Download Denoise Weights")));
+    let label = shown.iter().find(|s| s.starts_with("Download Denoise Weights")).cloned().expect("its download is offered");
+    let button = fixture.by_label(&label).expect("the download is a button");
+    fixture.click(&button).settle();
+    let files = fixture.by_label("Files and licences").expect("the window lists its files");
+    fixture.click(&files).settle();
+    let shown = texts(&fixture);
+    assert!(shown.iter().any(|t| t == "realesr-general-wdn-x4v3.pth"), "the denoise weights: {shown:?}");
+    assert!(!shown.iter().any(|t| t == "realesr-general-x4v3.pth"), "not the model that is there already: {shown:?}");
 }
 
 #[test]
@@ -655,6 +682,48 @@ fn fine_detail_sets_its_new_detail_by_keyboard_shows_its_time_first_and_says_its
         shown.iter().any(|t| t.starts_with("Detail drawn by a generative model") && t.contains(&format!("{} of 8", level(&app)))),
         "the result says its detail was drawn, and at what level: {shown:?}"
     );
+}
+
+/// A model whose files did not arrive says so in a window of its own, over nothing else: what to do, each file with a
+/// button that opens it in the browser, and the way to choose it. An install from a wrong file fails as a download
+/// does, without the network.
+#[test]
+fn a_model_whose_files_did_not_arrive_opens_a_window_with_the_way_to_install_it_by_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let inference = repixel_inference::Inference::with_store(dir.path().join("connections.json")).unwrap();
+    let (mut fixture, app) = window_over(Services::standard(Some(inference)), None);
+    let picture = open_an_image(&mut fixture, &app);
+    let window = "Install it by hand";
+    assert!(!texts(&fixture).iter().any(|t| t == window), "nothing failed");
+    run(&app, AppCommands::About);
+    fixture.settle();
+    let wrong = picture.path().join("photo-t.png");
+    let install = || Command::ModelsInstallFiles { model: repixel_engine::DownloadModel::General, paths: vec![wrong.clone()], accept_terms: false };
+    dispatch(&app, install());
+    let failed = |app: &Shared| app.borrow().as_ref().is_some_and(|a| a.last_error().is_some());
+    for _ in 0..300 {
+        fixture.settle();
+        if failed(&app) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fixture.settle();
+    assert!(failed(&app) && !texts(&fixture).iter().any(|t| t == window), "it waits for the window that is open");
+    fixture.key(craft::egui::Key::Escape, craft::egui::Modifiers::NONE).settle();
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s == window));
+    assert!(shown.iter().any(|t| t.starts_with("None of the chosen files")), "what went wrong: {shown:?}");
+    // Each file has a button of its own name, for those who hear it.
+    for file in ["realesr-general-x4v3.pth", "realesr-general-wdn-x4v3.pth"] {
+        assert!(shown.iter().any(|t| t == file), "{file}: {shown:?}");
+        assert!(fixture.by_label(&format!("Open in Browser: {file}")).is_some(), "{file}");
+    }
+    assert!(fixture.by_label("Choose Files\u{2026}").is_some() && fixture.by_label("Try Again").is_some());
+    let close = fixture.by_label("Close").expect("the window can be closed");
+    fixture.click(&close).settle();
+    let shown = texts(&fixture);
+    assert!(!shown.iter().any(|t| t == window), "closed: {shown:?}");
+    assert!(shown.iter().any(|t| t.starts_with("Download failed: None of the chosen files")), "the panel still says why: {shown:?}");
 }
 
 /// A stand-in face model that is ready and finds no faces.

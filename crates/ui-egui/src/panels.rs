@@ -1801,14 +1801,12 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                         if row.ready {
                             continue;
                         }
-                        // Not installed: its download (one click, or a window first for the fine-detail model, which
-                        // needs much of the computer), or how far it has got.
+                        // Not installed: its download, whose window says first what the model is, or how far it has got.
                         match row.job.as_ref().filter(|j| !j.state.is_final()) {
                             Some(job) => download_progress(ui, &tr, job),
                             None => {
                                 let size = row.bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
-                                let opens = if row.model == UpscaleModel::FineDetail { "\u{2026}" } else { "" };
-                                let label = format!("{} {}{size}{opens}", tr.t("Download"), tr.t(row.model.label()));
+                                let label = format!("{} {}{size}\u{2026}", tr.t("Download"), tr.t(row.model.label()));
                                 if Button::new(label).icon(IconId::new("cloud")).show(ui).clicked() {
                                     edits.download = Some(row.download);
                                 }
@@ -1971,7 +1969,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                     (UpscaleModel::General, false, Some(job)) if !job.state.is_final() => download_progress(ui, &tr, job),
                     (UpscaleModel::General, false, _) => {
                         let size = denoise_bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
-                        if Button::new(format!("{}{size}", tr.t("Download Denoise Weights"))).icon(IconId::new("cloud")).show(ui).clicked() {
+                        if Button::new(format!("{}{size}\u{2026}", tr.t("Download Denoise Weights"))).icon(IconId::new("cloud")).show(ui).clicked() {
                             edits.download = Some(DownloadModel::General);
                         }
                     }
@@ -1991,7 +1989,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                     (Availability::Unavailable { .. }, Some(job)) if !job.state.is_final() => download_progress(ui, &tr, job),
                     (Availability::Unavailable { .. }, _) => {
                         let size = compression_bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
-                        if Button::new(format!("{}{size}", tr.t("Download Compression Repair Model"))).icon(IconId::new("cloud")).show(ui).clicked() {
+                        if Button::new(format!("{}{size}\u{2026}", tr.t("Download Compression Repair Model"))).icon(IconId::new("cloud")).show(ui).clicked() {
                             edits.download = Some(DownloadModel::Compression);
                         }
                         if let Some(JobEntry { state: JobState::Failed { message }, .. }) = &repair_job {

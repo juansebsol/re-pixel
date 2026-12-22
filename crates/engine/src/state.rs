@@ -191,6 +191,10 @@ pub struct JobEntry {
     /// session, or typical for the fine-detail model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds_left: Option<f32>,
+    /// Why a failed download's files did not all arrive, and which are still to come, where they can be downloaded
+    /// in a browser and installed from there (`models.install_files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<repixel_core::DownloadProblem>,
 }
 
 /// The engine's state. Read it through [`crate::Engine::state`]; change it only with commands.

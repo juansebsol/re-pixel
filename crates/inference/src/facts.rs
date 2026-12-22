@@ -39,11 +39,50 @@ pub struct ModelFacts {
     pub training: Option<String>,
 }
 
-/// The facts of `what`, for the models whose download window shows them first: the fine-detail model, the dust
-/// model and the face model. The others download in one click and have none.
-pub fn model_facts(what: Downloadable) -> Option<ModelFacts> {
+/// The facts of `what`, which its download window shows before anything is fetched. The parameters are the count of the
+/// published weights.
+pub fn model_facts(what: Downloadable) -> ModelFacts {
     match what {
-        Downloadable::Upscaler(UpscaleModel::FineDetail) => Some(ModelFacts {
+        Downloadable::Upscaler(UpscaleModel::General) => ModelFacts {
+            scales: vec![4],
+            training: Some(REAL_ESRGAN_TRAINING.to_owned()),
+            ..network(
+                "Real-ESRGAN General v3",
+                "Xintao Wang and others",
+                1_213_296,
+                "A small convolutional network (SRVGGNetCompact). Its second file keeps more of the grain; Denoise sets how much of each is used.",
+            )
+        },
+        Downloadable::Upscaler(UpscaleModel::Photo) => ModelFacts {
+            scales: vec![4],
+            training: Some("The maker's own BHI dataset: 390,035 image tiles, with noise, blur, and JPEG and WebP compression added.".to_owned()),
+            ..network("4xBHI DAT2 real", "Philip Hofmann", 11_227_575, "A transformer network (DAT2).")
+        },
+        Downloadable::Upscaler(UpscaleModel::PhotoFast) => ModelFacts {
+            scales: vec![4],
+            training: Some(REAL_ESRGAN_TRAINING.to_owned()),
+            ..network("Real-ESRGAN x4plus", "Xintao Wang and others", 16_697_987, "A large convolutional network (RRDBNet, 23 blocks).")
+        },
+        Downloadable::Upscaler(UpscaleModel::WebPhoto) => ModelFacts {
+            scales: vec![4],
+            training: Some("The Nomos-v2 dataset: 6,000 images, with noise, lens blur, and JPEG and WebP compression added.".to_owned()),
+            ..network("4xNomosWebPhoto RealPLKSR", "Philip Hofmann", 7_389_680, REAL_PLKSR)
+        },
+        Downloadable::Upscaler(UpscaleModel::Art) => ModelFacts {
+            scales: vec![4],
+            training: Some(NOT_DESCRIBED.to_owned()),
+            ..network("Real-ESRGAN Anime v3", "Xintao Wang and others", 621_424, "A very small convolutional network (SRVGGNetCompact), made for anime video.")
+        },
+        Downloadable::Upscaler(UpscaleModel::Text) => ModelFacts {
+            scales: vec![2],
+            training: Some("8,000 images; the publisher does not say which.".to_owned()),
+            ..network("2x Text2HD RealPLKSR", "asterixcool", 7_368_908, REAL_PLKSR)
+        },
+        Downloadable::Repair => ModelFacts {
+            training: Some("The Nomos-v2 dataset: 6,000 images, with JPEG compression added.".to_owned()),
+            ..network("1xDeJPG RealPLKSR", "Philip Hofmann", 7_363_715, REAL_PLKSR)
+        },
+        Downloadable::Upscaler(UpscaleModel::FineDetail) => ModelFacts {
             name: "Kandinsky ImageSR 2.0".to_owned(),
             maker: "Kandinsky Lab".to_owned(),
             parameters: Some(3_960_000_000),
@@ -52,9 +91,9 @@ pub fn model_facts(what: Downloadable) -> Option<ModelFacts> {
             precision: Some("8-bit".to_owned()),
             method: Some("One-step diffusion: the same picture always gives the same result.".to_owned()),
             scales: vec![1, 2, 4],
-            training: Some("Not described by the publisher.".to_owned()),
-        }),
-        Downloadable::Faces => Some(ModelFacts {
+            training: Some(NOT_DESCRIBED.to_owned()),
+        },
+        Downloadable::Faces => ModelFacts {
             name: "GFPGAN v1.4".to_owned(),
             maker: "TencentARC".to_owned(),
             parameters: None,
@@ -64,8 +103,8 @@ pub fn model_facts(what: Downloadable) -> Option<ModelFacts> {
             method: Some("Rebuilds each face from what it learned of faces (a StyleGAN2 prior); features can change a little.".to_owned()),
             scales: Vec::new(),
             training: None,
-        }),
-        Downloadable::Dust => Some(ModelFacts {
+        },
+        Downloadable::Dust => ModelFacts {
             name: "FLUX.2 [klein] 4B".to_owned(),
             maker: "Black Forest Labs".to_owned(),
             parameters: Some(3_880_000_000),
@@ -76,8 +115,27 @@ pub fn model_facts(what: Downloadable) -> Option<ModelFacts> {
                 "Diffusion in two steps, told to remove dust and scratches. Only the places it cleaned are kept; every other pixel stays as it was.".to_owned(),
             ),
             scales: Vec::new(),
-            training: Some("Not described by the publisher.".to_owned()),
-        }),
-        Downloadable::Upscaler(_) | Downloadable::Repair => None,
+            training: Some(NOT_DESCRIBED.to_owned()),
+        },
+    }
+}
+
+/// What Real-ESRGAN's authors say they trained its photo models on.
+const REAL_ESRGAN_TRAINING: &str = "DF2K and OST, photo collections published for research.";
+const NOT_DESCRIBED: &str = "Not described by the publisher.";
+const REAL_PLKSR: &str = "A convolutional network with large kernels (RealPLKSR).";
+
+/// A model of one network, kept in the 32-bit weights it is published in.
+fn network(name: &str, maker: &str, parameters: u64, method: &str) -> ModelFacts {
+    ModelFacts {
+        name: name.to_owned(),
+        maker: maker.to_owned(),
+        parameters: Some(parameters),
+        decoder: None,
+        published_precision: None,
+        precision: Some("32-bit float".to_owned()),
+        method: Some(method.to_owned()),
+        scales: Vec::new(),
+        training: None,
     }
 }

@@ -12,7 +12,7 @@ person, at their request, from its publisher's own pinned address, after showing
 for it, after the person accepts them. The file is checked against its size and SHA-256 and kept in the person's
 models folder; RePixel never hosts, mirrors or bundles it. The shared AI client does the same for licence-gated
 models (Meta's SAM 3). Three models are offered this way: the face model ([Faces](#faces)), after its terms are
-accepted, and the General and Web photo upscale models, in one click
+accepted, and the General and Web photo upscale models
 ([decision 0007](decisions/0007-upscale-models-downloaded-from-their-publishers.md)).
 
 **Development-only use (decided 2026-11-24, ended 2026-11-25 by the repository owner):** `realesr-general-x4v3` was

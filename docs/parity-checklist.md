@@ -30,7 +30,7 @@ The professional upscaling workflow RePixel aims for, described in our own words
 | Processing | Batch over the whole queue | ✅ Enhance All (window, `enhance.run_all`, CLI), Stop All, each result saved as it is made when asked |
 | Export | Format, quality, destination, never overwrite the source | ✅ PNG or JPEG with quality, name suffix, beside each original or a chosen folder, sRGB profile, never overwrites; in the export window Export opens, Preferences and the CLI |
 | Export | TIFF, 16-bit, keeping metadata and the original colour profile | ⬜ |
-| Models | Download and setup from a catalogue | 🟡 General, Web photo (one click) and the face model (terms accepted first) download from their publishers, checked by size and SHA-256; a local file still installs; no catalogue of further models yet |
+| Models | Download and setup from a catalogue | 🟡 General, Web photo and the face model (terms accepted first) download from their publishers, checked by size and SHA-256; a local file still installs; no catalogue of further models yet |
 | Automation | CLI over the same engine | ✅ commands, run, inspect, models status and install, upscale |
 | Automation | MCP with read/write roots | ⬜ |
 | Release | Installers, cross-platform builds | ⬜ |

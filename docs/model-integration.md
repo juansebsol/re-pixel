@@ -104,6 +104,19 @@ downloads in the shared store (Preferences → Models, `repixel-cli models folde
 ([decision 0008](decisions/0008-choosing-the-models-folder.md)). `CRAFT_AI_DIR` moves the shared AI folder (store
 and models) for an isolated session, and `repixel-cli --ai-store FILE` uses an isolated store with models beside it.
 
+### When a download fails
+
+The shared downloader reports every connection failure as "could not reach the model source". After one, RePixel asks
+for the first byte of the same address with the same settings (`crates/inference/src/reach.rs`) and reports the cause it
+finds: the site's name was not found, it leads to a private address (a VPN's or proxy's stand-in addresses, some ad
+blockers), the connection was blocked, cut or not answered, the certificate was not accepted, or the proxy refused.
+Nothing is asked while downloads work.
+
+The window that then opens says what happened and what to do, and lists the files still missing with a button that opens
+each in the browser. The files chosen there, or given to `repixel-cli models install-files MODEL FILE...`, are recognised
+by size and SHA-256, copied into the models folder and installed with the checks of a download. This works for every
+model. A download that fails for another reason (a full disk, no graphics card) is reported in the panel only.
+
 ## Without a model
 
 RePixel's interface and CLI report AI upscaling as unavailable, with the shared client's own reason. No control

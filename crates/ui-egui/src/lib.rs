@@ -18,6 +18,7 @@
 mod app;
 pub mod commands;
 mod crop;
+mod download_failed;
 mod loader;
 mod menus;
 mod panels;

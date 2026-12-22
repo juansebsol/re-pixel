@@ -24,8 +24,9 @@ pub(crate) enum Task {
     Enhance(EnhanceTask),
     /// Write `image` beside (or instead into `folder`) the source at `source`, never over an existing file.
     Export { image: Arc<DisplayImage>, spec: repixel_core::ExportSpec, source: PathBuf, folder: PathBuf },
-    /// Download a model from its publishers and install it; `accepted` says the person accepted any terms it has.
-    Download { inference: Arc<repixel_inference::Inference>, what: repixel_inference::Downloadable, accepted: bool },
+    /// Download a model from its publishers and install it, or install it from the files `chosen` by hand; `accepted`
+    /// says the person accepted any terms it has.
+    Download { inference: Arc<repixel_inference::Inference>, what: repixel_inference::Downloadable, accepted: bool, chosen: Option<Vec<PathBuf>> },
 }
 
 /// Decode the source at `path` and enlarge it as `request` asks.
@@ -108,6 +109,8 @@ pub(crate) enum Update {
     Exported { job: JobId, name: String, bytes: u64, warnings: Vec<String> },
     /// It failed, in words a person can read.
     Failed { job: JobId, message: String },
+    /// A download failed for a reason the person can do something about, or do by hand.
+    Undelivered { job: JobId, problem: repixel_core::DownloadProblem },
     /// It stopped on request.
     Cancelled { job: JobId },
 }
@@ -233,7 +236,7 @@ fn run(work: Work, runners: &Runners, report: &Sender<Update>, waker: Option<&Wa
             Some(image) => enhance(job, image, &task, runners, &work.cancel, &send),
             None => Update::Failed { job, message: "an enhancement needs an image".to_owned() },
         },
-        Task::Download { inference, what, accepted } => {
+        Task::Download { inference, what, accepted, chosen } => {
             // Progress in KiB, so a large model fits the counters.
             let mut progress = |done: u64, total: u64| {
                 send(Update::Progress {
@@ -243,9 +246,14 @@ fn run(work: Work, runners: &Runners, report: &Sender<Update>, waker: Option<&Wa
                     left: None,
                 })
             };
-            match inference.download(what, accepted, &work.cancel, &mut progress) {
+            let installed = match &chosen {
+                Some(files) => inference.install_files(what, files, accepted, &work.cancel, &mut progress),
+                None => inference.download(what, accepted, &work.cancel, &mut progress),
+            };
+            match installed {
                 Ok(installed) => Update::Downloaded { job, model: installed.model, bound: installed.bound },
                 Err(_) if work.cancel.load(Ordering::Acquire) => Update::Cancelled { job },
+                Err(repixel_inference::InferenceError::Files(problem)) => Update::Undelivered { job, problem },
                 Err(e) => Update::Failed { job, message: e.to_string() },
             }
         }

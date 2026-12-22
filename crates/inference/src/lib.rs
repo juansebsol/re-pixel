@@ -15,11 +15,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod card;
+mod chosen;
 mod download;
 mod faces;
 mod facts;
 mod feature;
 mod folder;
+mod reach;
 mod room;
 mod tile;
 
@@ -97,6 +99,9 @@ pub enum InferenceError {
     /// A model file could not be installed.
     #[error("the model could not be installed: {0}")]
     Install(String),
+    /// The model's files did not all arrive from their publishers, or the files chosen by hand are not all it needs.
+    #[error("{0}")]
+    Files(repixel_core::DownloadProblem),
     /// A tile could not be started.
     #[error("{0}")]
     Run(String),

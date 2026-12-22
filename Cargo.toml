@@ -26,6 +26,8 @@ craft-ai-native = { git = "https://github.com/storytold/craft-ai-integrations", 
 craft-ai-egui = { git = "https://github.com/storytold/craft-ai-integrations", rev = "a822ad5b4db2c0dcd7a43bb62d6d75251fd3f8b5" }
 craft-ai-engine = { git = "https://github.com/storytold/craft-ai-integrations", rev = "a822ad5b4db2c0dcd7a43bb62d6d75251fd3f8b5" }
 craft-ai-features = { git = "https://github.com/storytold/craft-ai-integrations", rev = "a822ad5b4db2c0dcd7a43bb62d6d75251fd3f8b5" }
+craft-ai-http = { git = "https://github.com/storytold/craft-ai-integrations", rev = "a822ad5b4db2c0dcd7a43bb62d6d75251fd3f8b5" }
+craft-ai-media = { git = "https://github.com/storytold/craft-ai-integrations", rev = "a822ad5b4db2c0dcd7a43bb62d6d75251fd3f8b5" }
 # LightCraft's face finder (YuNet on its own checked pure-Rust interpreter), at one reviewed commit. A departure from
 # shared rule 9 (an app should not depend on another app's crates) until the detector moves into craft-libs; see
 # docs/dependency-compatibility.md.

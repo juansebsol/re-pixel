@@ -2,6 +2,7 @@
 //! point.
 
 use crate::commands::{AppCommands, CompareCommands, EnhanceCommands, FileCommands, PanelCommands};
+use crate::download_failed::{self, FailedDownload};
 use crate::loader::Loader;
 use crate::menus::Menus;
 use crate::panels;
@@ -75,6 +76,8 @@ enum Pick {
     Folder,
     Model,
     ExportFolder,
+    /// The files of a model whose download failed.
+    Downloaded(DownloadModel),
 }
 
 /// The open Preferences window: the settings model it edits, with the app's own part (the Models page), its own
@@ -124,6 +127,8 @@ pub struct RePixelApp {
     /// The download window of a model whose terms must be accepted first (the face model's), or that needs more of
     /// the computer than room for its files (the fine-detail model's), while it is open.
     pub(crate) download_window: Option<DownloadWindow>,
+    /// The window of a download that failed, while it is open.
+    pub(crate) failed_download: Option<FailedDownload>,
     /// The export window while it is open (Export at the panel's foot, or the menu's Export…).
     pub(crate) export_window: Option<ExportWindow>,
     /// Download jobs started from the window, and the model each makes the one in use when it is done.
@@ -148,7 +153,9 @@ pub(crate) struct DownloadWindow {
     bytes: u64,
     needs: Option<repixel_engine::Needs>,
     /// What the model is, shown under the title and on the Model details tab.
-    facts: Option<repixel_engine::ModelFacts>,
+    facts: repixel_engine::ModelFacts,
+    /// Whether General is installed and only its denoise weights are fetched.
+    denoise_only: bool,
     /// Whether the Model details tab is the one shown (the overview otherwise).
     details: bool,
     accepted: bool,
@@ -218,6 +225,7 @@ impl RePixelApp {
             compression,
             dust,
             download_window: None,
+            failed_download: None,
             export_window: None,
             downloads_after: Vec::new(),
             download_bytes: Vec::new(),
@@ -359,14 +367,20 @@ impl RePixelApp {
         self.download_bytes.iter().find(|(m, _)| *m == model).map(|(_, b)| *b)
     }
 
-    /// Downloads `model`: at once when its files come with no terms to accept and it needs no more than room for its
-    /// files (one click), otherwise after its download window shows the terms and needs and the person confirms.
+    /// Opens `model`'s download window: what the model is, what is fetched and on what terms. The download starts when
+    /// the person confirms it there.
     pub(crate) fn open_download(&mut self, model: DownloadModel) {
         match self.engine_query(Command::ModelsTerms { model }) {
-            Ok(Outcome::Terms { files, bytes, needs, facts }) if needs.is_some() || files.iter().any(|f| f.accept_required) => {
-                self.download_window = Some(DownloadWindow { model, files, bytes, needs, facts, details: false, accepted: false, risk_accepted: false });
+            Ok(Outcome::Terms { mut files, mut bytes, needs, facts }) => {
+                let denoise_only = model == DownloadModel::General && matches!(self.models.get(&UpscaleModel::General), Some(Availability::Ready { .. }));
+                if denoise_only && files.len() > 1 {
+                    // The model's own file comes first.
+                    bytes -= files.remove(0).bytes;
+                }
+                self.download_window =
+                    Some(DownloadWindow { model, files, bytes, needs, facts, denoise_only, details: false, accepted: false, risk_accepted: false });
             }
-            Ok(_) => self.start_download(model, false, false),
+            Ok(_) => {}
             Err(e) => self.last_error = Some(e),
         }
     }
@@ -375,15 +389,50 @@ impl RePixelApp {
     /// card whose memory cannot be read was). When it is done the model is the one in use: the upscaler chosen, or
     /// face restoration on.
     fn start_download(&mut self, model: DownloadModel, accepted: bool, risk: bool) {
-        match self.engine.execute(Command::ModelsDownload { model, accept_terms: accepted, accept_unread_card: risk }) {
+        self.start_install(model, Command::ModelsDownload { model, accept_terms: accepted, accept_unread_card: risk });
+    }
+
+    /// Runs `command`, which installs `model`, and remembers the job so the model becomes the one in use.
+    fn start_install(&mut self, model: DownloadModel, command: Command) -> Option<repixel_core::JobId> {
+        let mut started = None;
+        match self.engine.execute(command) {
             Ok(Outcome::Started { job }) => {
                 self.downloads_after.push((job.id, model));
                 self.last_error = None;
+                started = Some(job.id);
             }
             Ok(_) => self.last_error = None,
             Err(e) => self.last_error = Some(e.to_string()),
         }
         self.take_events();
+        started
+    }
+
+    /// Downloads `model` again after it failed. Its terms, and the risk of an unread graphics card, were accepted
+    /// before it started the first time.
+    pub(crate) fn retry_download(&mut self, model: DownloadModel) {
+        self.start_download(model, true, false);
+    }
+
+    /// Installs `model`, whose download failed, from the files the person chose. The window stays until that ends.
+    fn install_downloaded(&mut self, model: DownloadModel, paths: Vec<PathBuf>) {
+        let job = self.start_install(model, Command::ModelsInstallFiles { model, paths, accept_terms: true });
+        match (job, self.failed_download.as_mut()) {
+            (Some(_), Some(window)) => window.installing = job,
+            _ => self.failed_download = None,
+        }
+    }
+
+    /// Opens a model's file in the person's browser.
+    pub(crate) fn open_in_browser(&mut self, address: &str) {
+        if let Err(why) = craft::platform::open::open_external(address) {
+            self.last_error = Some(format!("{} {why}", self.tr.t("The browser could not be opened:")));
+        }
+    }
+
+    /// Whether a window other than a failed download's is open, which that one waits for.
+    pub(crate) fn other_window_open(&self) -> bool {
+        self.prefs_window.is_some() || self.about_open || self.download_window.is_some() || self.export_window.is_some()
     }
 
     /// Takes in the engine's news (background progress and results, installs) and answers it: a fresh model
@@ -397,6 +446,11 @@ impl RePixelApp {
                 Event::ResultReady { image } if self.engine.state().selected == Some(image) => show_result = true,
                 Event::JobChanged { job } => {
                     let Some(entry) = self.engine.state().job(job).cloned() else { continue };
+                    if entry.kind == JobKind::Download {
+                        // A download's job is named after its model.
+                        let model = self.download_bytes.iter().map(|(model, _)| *model).find(|model| model.label() == entry.name);
+                        download_failed::follow(&mut self.failed_download, &entry, model);
+                    }
                     match (&entry.kind, &entry.state) {
                         (JobKind::Download, repixel_core::JobState::Finished) => {
                             self.refresh_upscale();
@@ -786,6 +840,18 @@ impl RePixelApp {
         self.picks.push((id, Pick::Model));
     }
 
+    /// Shows the Open dialog for the files of `model` that a browser downloaded, starting where browsers save them. Any
+    /// type: they are recognised by content. The answer is taken on a later pass.
+    pub(crate) fn pick_downloaded_files(&mut self, model: DownloadModel) {
+        let Some((service, _)) = &self.files else { return };
+        let mut request = PickRequest::open_many("downloaded-models").title(self.tr.t("Choose the Downloaded Files"));
+        if let Some(downloads) = std::env::home_dir().map(|home| home.join("Downloads")).filter(|d| d.is_dir()) {
+            request = request.default_directory(downloads);
+        }
+        let id = service.pick(request);
+        self.picks.push((id, Pick::Downloaded(model)));
+    }
+
     /// Shows the folder dialog for where results are saved. The answer is taken on a later pass.
     fn pick_export_folder(&mut self) {
         let Some((service, _)) = &self.files else { return };
@@ -837,6 +903,12 @@ impl RePixelApp {
                         self.dispatch(Command::ModelsInstall { path });
                     }
                 }
+                (Pick::Downloaded(model), _) => {
+                    let paths = answer.paths();
+                    if !paths.is_empty() {
+                        self.install_downloaded(model, paths);
+                    }
+                }
                 (Pick::ExportFolder, _) => {
                     if let Some(path) = answer.first_path() {
                         // Into the export window while it is open, kept when the person exports.
@@ -853,7 +925,8 @@ impl RePixelApp {
         }
     }
 
-    /// Shows the window's shell and its contents, then the Preferences, About, download and export windows when open.
+    /// Shows the window's shell and its contents, then the Preferences, About, download, export and failed-download
+    /// windows when open.
     pub fn show(&mut self, ui: &mut Ui) {
         if self.engine.poll() {
             self.take_events();
@@ -884,6 +957,7 @@ impl RePixelApp {
         self.show_about(ui);
         self.show_download_window(ui);
         panels::export_window(ui, self);
+        download_failed::show(ui, self);
     }
 
     /// Space held shows the original in place of the comparison, while the pointer is over the image or no control
@@ -907,7 +981,7 @@ impl RePixelApp {
     }
 
     /// The download window. A line says what the model does, and the model's name, maker, size and precision follow
-    /// it where it has them. Two tabs then split the rest. Overview: a checklist of what the download fetches and,
+    /// it. Two tabs then split the rest. Overview: a checklist of what the download fetches and,
     /// for the fine-detail model, what installing it needs of this computer (each row's tag says what this computer
     /// has, in words and its tone) and how long it takes; one notice says why it cannot be installed here, with the
     /// fix RePixel offers for a full disk (another models folder, in Preferences). Model details: what the model is.
@@ -922,9 +996,10 @@ impl RePixelApp {
         let title = match model {
             DownloadModel::Faces => tr.t("Download Face Model"),
             DownloadModel::Dust => tr.t("Download Dust Model"),
+            DownloadModel::Compression => tr.t("Download Compression Repair Model"),
+            DownloadModel::General if window.denoise_only => tr.t("Download Denoise Weights"),
             // The model's name in the panel, in our own words; the facts and files below credit its publisher.
-            DownloadModel::FineDetail => format!("{} {}", tr.t("Download"), tr.t(UpscaleModel::FineDetail.label())),
-            _ => format!("{} {}", tr.t("Download"), model.label()),
+            _ => format!("{} {}", tr.t("Download"), tr.t(panel_name(model))),
         };
         let must_accept = window.files.iter().any(|f| f.accept_required);
         let refusal = window.needs.as_ref().and_then(|n| n.refusal.clone());
@@ -944,44 +1019,40 @@ impl RePixelApp {
         let mut open = true;
         let mut choose_folder = false;
         let out = craft::ui::dialog::Dialog::new(title).opened(Bind::bound(&mut open)).buttons(buttons).show(ui, |ui, _| {
-            if let Some(about) = model_summary(&tr, model) {
-                let _ = Text::new(about).shade(Shade::Muted).show(ui);
+            let summary = if window.denoise_only { "Lets you choose how much noise the General model removes." } else { model_summary(model) };
+            let _ = Text::new(tr.t(summary)).shade(Shade::Muted).show(ui);
+            identity_row(ui, &tr, &window.facts);
+            let tabs = [Entry::new("overview", tr.t("Overview")), Entry::new("model", tr.t("Model details"))];
+            let shown = if window.details { "model" } else { "overview" };
+            if let Some(picked) =
+                Segmented::new(tr.t("Download details"), Bind::given(shown), &tabs).sizing(Sizing::FillWidth).show(ui).events.committed().copied()
+            {
+                window.details = picked == "model";
             }
-            if let Some(facts) = &window.facts {
-                identity_row(ui, &tr, facts);
-                let tabs = [Entry::new("overview", tr.t("Overview")), Entry::new("model", tr.t("Model details"))];
-                let shown = if window.details { "model" } else { "overview" };
-                if let Some(picked) =
-                    Segmented::new(tr.t("Download details"), Bind::given(shown), &tabs).sizing(Sizing::FillWidth).show(ui).events.committed().copied()
-                {
-                    window.details = picked == "model";
-                }
-            }
-            match window.facts.as_ref().filter(|_| window.details) {
-                Some(facts) => model_details(ui, &tr, facts, &window.files),
-                None => {
-                    overview(ui, &tr, window.bytes, &window.files, window.needs.as_ref());
-                    if let Some(needs) = &window.needs {
-                        if let (true, Some(card_memory)) = (may_accept, card_memory) {
-                            let card = needs.card.clone().unwrap_or_else(|| tr.t("This graphics card"));
-                            let unread = format!("{} {card} {}", tr.t("RePixel cannot read how much memory"), tr.t("has of its own."));
-                            let _ = Notice::new(Tone::Warn, unread).show(ui);
-                            let label = format!(
-                                "{} {} GB {}",
-                                tr.t("My graphics card has at least"),
-                                card_memory >> 30,
-                                tr.t("of its own memory; install and run this model on it at my own risk")
-                            );
-                            let _ = Checkbox::new(Bind::bound(&mut window.risk_accepted)).label(label).show(ui);
-                        } else if let Some(refusal) = &needs.refusal {
-                            let (first, rest, full_disk) = problems(&tr, needs, refusal);
-                            let mut notice = Notice::new(Tone::Bad, first).lines(rest);
-                            if full_disk {
-                                notice = notice.action(NoticeAction::new(tr.t("Choose Folder\u{2026}")));
-                            }
-                            if notice.show(ui).action.is_some() {
-                                choose_folder = true;
-                            }
+            if window.details {
+                model_details(ui, &tr, &window.facts, &window.files);
+            } else {
+                overview(ui, &tr, window.bytes, &window.files, window.needs.as_ref());
+                if let Some(needs) = &window.needs {
+                    if let (true, Some(card_memory)) = (may_accept, card_memory) {
+                        let card = needs.card.clone().unwrap_or_else(|| tr.t("This graphics card"));
+                        let unread = format!("{} {card} {}", tr.t("RePixel cannot read how much memory"), tr.t("has of its own."));
+                        let _ = Notice::new(Tone::Warn, unread).show(ui);
+                        let label = format!(
+                            "{} {} GB {}",
+                            tr.t("My graphics card has at least"),
+                            card_memory >> 30,
+                            tr.t("of its own memory; install and run this model on it at my own risk")
+                        );
+                        let _ = Checkbox::new(Bind::bound(&mut window.risk_accepted)).label(label).show(ui);
+                    } else if let Some(refusal) = &needs.refusal {
+                        let (first, rest, full_disk) = problems(&tr, needs, refusal);
+                        let mut notice = Notice::new(Tone::Bad, first).lines(rest);
+                        if full_disk {
+                            notice = notice.action(NoticeAction::new(tr.t("Choose Folder\u{2026}")));
+                        }
+                        if notice.show(ui).action.is_some() {
+                            choose_folder = true;
                         }
                     }
                 }
@@ -1060,13 +1131,27 @@ fn whole_gb(bytes: u64) -> u64 {
     bytes.saturating_add(512 << 20) >> 30
 }
 
-/// What a model that opens a download window does, in a line.
-fn model_summary(tr: &Tr, model: DownloadModel) -> Option<String> {
+/// The name the panel gives `model`, for its download window's title.
+fn panel_name(model: DownloadModel) -> &'static str {
+    match UpscaleModel::EVERY.into_iter().find(|&m| DownloadModel::upscaler(m) == model) {
+        Some(upscaler) => upscaler.label(),
+        None => model.label(),
+    }
+}
+
+/// What `model` does, in a line.
+fn model_summary(model: DownloadModel) -> &'static str {
     match model {
-        DownloadModel::FineDetail => Some(tr.t("Draws new detail as it enlarges: the most detailed model, and the slowest.")),
-        DownloadModel::Faces => Some(tr.t("Restores faces after enlarging.")),
-        DownloadModel::Dust => Some(tr.t("Removes dust spots, hairs and scratches, as on scanned film, and redraws only those places.")),
-        _ => None,
+        DownloadModel::General => "Enlarges most photos and pictures, fast.",
+        DownloadModel::Photo => "Enlarges photos with fine natural texture, such as fur, foliage and landscapes. Slower than General.",
+        DownloadModel::PhotoFast => "Enlarges photos with fine natural texture. Faster and softer than the detailed Photo model.",
+        DownloadModel::WebPhoto => "Enlarges photos that were shrunk or recompressed for the web, and cleans them up.",
+        DownloadModel::Art => "Enlarges drawings, anime and cartoons.",
+        DownloadModel::Text => "Enlarges screenshots, scans and graphics so text stays legible.",
+        DownloadModel::Compression => "Removes JPEG blocks and ringing before enlarging.",
+        DownloadModel::FineDetail => "Draws new detail as it enlarges: the most detailed model, and the slowest.",
+        DownloadModel::Faces => "Restores faces after enlarging.",
+        DownloadModel::Dust => "Removes dust spots, hairs and scratches, as on scanned film, and redraws only those places.",
     }
 }
 
@@ -1107,9 +1192,14 @@ fn identity_row(ui: &mut Ui, tr: &Tr, facts: &repixel_engine::ModelFacts) {
     });
 }
 
-/// A parameter count as a tag: "4B", "84M".
+/// A parameter count as a tag: "4B", "84M", "1.2M", "621K".
 fn short_count(n: u64) -> String {
-    if n >= 1_000_000_000 { format!("{}B", (n + 500_000_000) / 1_000_000_000) } else { format!("{}M", (n + 500_000) / 1_000_000) }
+    match n {
+        1_000_000_000.. => format!("{:.0}B", n as f64 / 1e9),
+        10_000_000.. => format!("{:.0}M", n as f64 / 1e6),
+        1_000_000.. => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.0}K", n as f64 / 1e3),
+    }
 }
 
 /// One row of the overview's checklist, as a line across the box: `icon` (what the row is, or whether this computer
@@ -1203,12 +1293,11 @@ fn overview(ui: &mut Ui, tr: &Tr, bytes: u64, files: &[repixel_engine::FileTerms
 
 /// The Model details tab: what the model is, as aligned rows. The licences are the files' own, each once.
 fn model_details(ui: &mut Ui, tr: &Tr, facts: &repixel_engine::ModelFacts, files: &[repixel_engine::FileTerms]) {
-    let count = |n: u64| {
-        if n >= 1_000_000_000 {
-            tr.t("About {} billion").replace("{}", &((n + 500_000_000) / 1_000_000_000).to_string())
-        } else {
-            tr.t("About {} million").replace("{}", &((n + 500_000) / 1_000_000).to_string())
-        }
+    let count = |n: u64| match n {
+        1_000_000_000.. => tr.t("About {} billion").replace("{}", &format!("{:.0}", n as f64 / 1e9)),
+        10_000_000.. => tr.t("About {} million").replace("{}", &format!("{:.0}", n as f64 / 1e6)),
+        1_000_000.. => tr.t("About {} million").replace("{}", &format!("{:.1}", n as f64 / 1e6)),
+        _ => tr.t("About {} thousand").replace("{}", &format!("{:.0}", n as f64 / 1e3)),
     };
     let mut licences: Vec<&str> = Vec::new();
     for file in files {

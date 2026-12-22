@@ -2272,6 +2272,7 @@ dependencies = [
  "craft-imaging",
  "craft-menu",
  "craft-pages",
+ "craft-platform",
  "craft-print",
  "craft-quit",
  "craft-review",
@@ -9738,6 +9739,8 @@ dependencies = [
  "craft-ai-client",
  "craft-ai-core",
  "craft-ai-features",
+ "craft-ai-http",
+ "craft-ai-media",
  "craft-ai-native",
  "fs4",
  "repixel-core",
@@ -9749,6 +9752,8 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
+ "ureq 3.5.2",
+ "url",
  "winreg",
 ]
 

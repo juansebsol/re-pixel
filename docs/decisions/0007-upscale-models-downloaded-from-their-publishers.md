@@ -1,6 +1,8 @@
 # 0007 The upscale models are downloaded from their publishers, in one click
 
-Date: 2026-11-25. Status: accepted (the repository owner).
+Date: 2026-11-25. Status: accepted (the repository owner). Changed 2026-12-22 (the repository owner): the panel's Download
+button opens a window that shows the model, its files and their terms, and the download starts when it is confirmed
+there.
 
 ## Context
 

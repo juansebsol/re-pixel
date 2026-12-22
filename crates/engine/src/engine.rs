@@ -167,7 +167,7 @@ impl Engine {
             Command::EnhanceRunAll { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
             }
-            Command::ModelsDownload { .. } if self.services.inference.is_none() => {
+            Command::ModelsDownload { .. } | Command::ModelsInstallFiles { .. } if self.services.inference.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_AI });
             }
             Command::ExportRun { id, .. } => {
@@ -269,6 +269,7 @@ impl Engine {
             Command::ModelsStatus => Ok(self.models_status()),
             Command::ModelsInstall { path } => self.install(&path),
             Command::ModelsDownload { model, accept_terms, accept_unread_card } => self.download(model, accept_terms, accept_unread_card),
+            Command::ModelsInstallFiles { model, paths, accept_terms } => self.install_files(model, paths, accept_terms),
             Command::ModelsTerms { model } => self.terms(model),
             Command::ViewSetComparison { mode } => self.set_comparison(mode),
             Command::ModelsSetPhotoVersion { version } => {
@@ -619,7 +620,8 @@ impl Engine {
             seconds_per_tile: typical.map(|t| t.tile),
             setup_seconds: typical.map(|t| t.setup),
         });
-        let facts = download.facts.map(|f| ModelFacts {
+        let f = download.facts;
+        let facts = ModelFacts {
             name: f.name,
             maker: f.maker,
             parameters: f.parameters,
@@ -629,7 +631,7 @@ impl Engine {
             method: f.method,
             scales: f.scales,
             training: f.training,
-        });
+        };
         Ok(Outcome::Terms { files, bytes: download.bytes, needs, facts })
     }
 
@@ -754,22 +756,40 @@ impl Engine {
             inference.accept_unread_card().map_err(|e| EngineError::NotReady(e.to_string()))?;
             self.events.push(Event::ModelsChanged);
         }
-        let terms = repixel_inference::download_terms(model.what()).map_err(|e| EngineError::NotReady(e.to_string()))?;
-        if terms.needs_acceptance() && !accepted {
-            return Err(EngineError::NotReady(
-                "The face model's terms must be accepted first (accept_terms). GFPGAN's weights come with no licence of their own and were trained \
-                 on a collection licensed for non-commercial use only; models.terms shows the details."
-                    .to_owned(),
-            ));
-        }
-        let name = model.label().to_owned();
-        if let Some(job) = self.state.jobs.iter().find(|j| j.kind == JobKind::Download && j.name == name && !j.state.is_final()) {
+        check_terms(model, accepted)?;
+        if let Some(job) = self.active_download(model) {
             return Ok(Outcome::Started { job: job.clone() });
         }
+        self.queue_install(inference, model, accepted, None)
+    }
+
+    /// Queues installing `model` from files the person downloaded themselves, on the same terms as its download.
+    fn install_files(&mut self, model: DownloadModel, paths: Vec<PathBuf>, accepted: bool) -> Result<Outcome, EngineError> {
+        let inference = self.services.inference.clone().ok_or(EngineError::Unavailable { command: "models.install_files", reason: NO_AI })?;
+        check_terms(model, accepted)?;
+        if self.active_download(model).is_some() {
+            return Err(EngineError::NotReady("This model is downloading. Stop the download before installing it from files.".to_owned()));
+        }
+        self.queue_install(inference, model, accepted, Some(paths))
+    }
+
+    /// `model`'s download (or install from files) that is waiting or running.
+    fn active_download(&self, model: DownloadModel) -> Option<&JobEntry> {
+        self.state.jobs.iter().find(|j| j.kind == JobKind::Download && j.name == model.label() && !j.state.is_final())
+    }
+
+    /// Queues `model`'s install, from its publishers or the files `chosen` by hand.
+    fn queue_install(
+        &mut self,
+        inference: Arc<repixel_inference::Inference>,
+        model: DownloadModel,
+        accepted: bool,
+        chosen: Option<Vec<PathBuf>>,
+    ) -> Result<Outcome, EngineError> {
         // Refused now rather than as a failed job: a chosen folder that is missing, or the model in use from another
         // folder (downloading it again would keep it twice).
         inference.check_download(model.what()).map_err(|e| EngineError::NotReady(e.to_string()))?;
-        self.queue(JobKind::Download, None, name, Task::Download { inference, what: model.what(), accepted })
+        self.queue(JobKind::Download, None, model.label().to_owned(), Task::Download { inference, what: model.what(), accepted, chosen })
     }
 
     /// Whether `model` can run now, from the shared client (or the stand-in runner a test installed).
@@ -819,6 +839,7 @@ impl Engine {
             output_bytes: None,
             warnings: Vec::new(),
             seconds_left: None,
+            problem: None,
         };
         self.state.jobs.push(entry.clone());
         self.events.push(Event::JobChanged { job: id });
@@ -1022,6 +1043,7 @@ impl Engine {
             Update::Progress { job, done, total, left } => (*job, JobState::Running { done: *done, total: *total }, *left),
             Update::Enhanced { job, .. } | Update::Exported { job, .. } | Update::Downloaded { job, .. } => (*job, JobState::Finished, None),
             Update::Failed { job, message } => (*job, JobState::Failed { message: message.clone() }, None),
+            Update::Undelivered { job, problem } => (*job, JobState::Failed { message: problem.to_string() }, None),
             Update::Cancelled { job } => (*job, JobState::Cancelled, None),
         };
         let Some(job) = self.state.jobs.iter_mut().find(|j| j.id == id) else { return };
@@ -1104,6 +1126,7 @@ impl Engine {
                 }
                 self.events.push(Event::ModelsChanged);
             }
+            Update::Undelivered { problem, .. } => job.problem = Some(problem),
             _ => {}
         }
         if finished {
@@ -1137,6 +1160,7 @@ impl Engine {
             output_bytes: None,
             warnings: Vec::new(),
             seconds_left: None,
+            problem: None,
         };
         self.state.jobs.push(job);
         self.events.push(Event::JobChanged { job: id });
@@ -1159,6 +1183,19 @@ fn model_label(what: repixel_inference::Downloadable) -> &'static str {
         repixel_inference::Downloadable::Repair => "Compression repair",
         repixel_inference::Downloadable::Dust => "Remove dust and scratches",
     }
+}
+
+/// Refuses `model` while it has terms that must be accepted first and they are not.
+fn check_terms(model: DownloadModel, accepted: bool) -> Result<(), EngineError> {
+    let terms = repixel_inference::download_terms(model.what()).map_err(|e| EngineError::NotReady(e.to_string()))?;
+    if terms.needs_acceptance() && !accepted {
+        return Err(EngineError::NotReady(
+            "The face model's terms must be accepted first (accept_terms). GFPGAN's weights come with no licence of their own and were trained \
+             on a collection licensed for non-commercial use only; models.terms shows the details."
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The file name for reports; never the full path.

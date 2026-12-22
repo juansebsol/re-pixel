@@ -168,6 +168,17 @@ enum ModelsCmd {
         #[arg(long)]
         accept_unread_card: bool,
     },
+    /// Install a model from files you downloaded in a browser, for when RePixel cannot download it: a failed download
+    /// lists the files and their addresses. The files are recognised by content, whatever they are called, and copied.
+    InstallFiles {
+        #[arg(value_enum)]
+        model: DownloadArg,
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Accept the model's terms (shown by `repixel-cli models terms`).
+        #[arg(long)]
+        accept_terms: bool,
+    },
     /// What downloading a model fetches (files, sizes, sites) and on what terms.
     Terms {
         #[arg(value_enum)]
@@ -350,6 +361,9 @@ fn main() -> ExitCode {
         }
         Cmd::Models { command: ModelsCmd::Status } => vec![Ok(Command::ModelsStatus)],
         Cmd::Models { command: ModelsCmd::Install { file } } => vec![Ok(Command::ModelsInstall { path: file })],
+        Cmd::Models { command: ModelsCmd::InstallFiles { model, files, accept_terms } } => {
+            vec![Ok(Command::ModelsInstallFiles { model: model.into(), paths: files, accept_terms })]
+        }
         Cmd::Models { command: ModelsCmd::Terms { model } } => vec![Ok(Command::ModelsTerms { model: model.into() })],
         Cmd::Models { command: ModelsCmd::Folder { folder: None, default: false } } => vec![Ok(Command::ModelsFolder)],
         Cmd::Models { command: ModelsCmd::Folder { default: true, .. } } => vec![Ok(Command::ModelsResetFolder)],
@@ -726,7 +740,7 @@ fn text(outcome: &repixel_engine::Outcome) -> String {
             lines.join("\n")
         }
         Outcome::Terms { files, bytes, needs, facts } => {
-            let mut lines = facts.as_ref().map(describe_facts).unwrap_or_default();
+            let mut lines = describe_facts(facts);
             lines.push(format!("downloads {} from its publishers:", size(*bytes)));
             for f in files {
                 let accept = if f.accept_required { " (must be accepted)" } else { "" };
@@ -776,14 +790,24 @@ fn describe_facts(facts: &repixel_engine::ModelFacts) -> Vec<String> {
     lines
 }
 
-/// A parameter count to the nearest whole billion or million: "about 4 billion", "about 84 million".
+/// A parameter count in words, rounded: "about 4 billion", "about 84 million", "about 1.2 million", "about 621 thousand".
 fn about_count(n: u64) -> String {
-    if n >= 1_000_000_000 { format!("about {} billion", (n + 500_000_000) / 1_000_000_000) } else { format!("about {} million", (n + 500_000) / 1_000_000) }
+    match n {
+        1_000_000_000.. => format!("about {:.0} billion", n as f64 / 1e9),
+        10_000_000.. => format!("about {:.0} million", n as f64 / 1e6),
+        1_000_000.. => format!("about {:.1} million", n as f64 / 1e6),
+        _ => format!("about {:.0} thousand", n as f64 / 1e3),
+    }
 }
 
-/// A parameter count to three figures: "3.96 B", "84 M".
+/// A parameter count to two or three figures: "3.96 B", "84 M", "1.2 M", "621 K".
 fn short_count(n: u64) -> String {
-    if n >= 1_000_000_000 { format!("{:.2} B", n as f64 / 1e9) } else { format!("{:.0} M", n as f64 / 1e6) }
+    match n {
+        1_000_000_000.. => format!("{:.2} B", n as f64 / 1e9),
+        10_000_000.. => format!("{:.0} M", n as f64 / 1e6),
+        1_000_000.. => format!("{:.1} M", n as f64 / 1e6),
+        _ => format!("{:.0} K", n as f64 / 1e3),
+    }
 }
 
 /// A size in decimal units: "8.1 GB", "349 MB", "233 KB".
@@ -890,6 +914,13 @@ fn describe_job(job: &JobEntry) -> String {
     let mut line = format!("{} {kind} {}: {state}", job.id, job.name);
     for warning in &job.warnings {
         line.push_str(&format!("\n  note: {warning}"));
+    }
+    if let Some(problem) = &job.problem {
+        line.push_str(&format!("\n  {}", problem.reason.advice()));
+        line.push_str("\n  To install it by hand, download these in a browser, then run repixel-cli models install-files:");
+        for file in &problem.files {
+            line.push_str(&format!("\n    {} ({})", file.address, size(file.bytes)));
+        }
     }
     line
 }

@@ -29,6 +29,7 @@ repixel-cli upscale --model photo dog.jpg                 # enlarge with it: the
 repixel-cli models download art                           # the art model (drawings, anime, cartoons)
 repixel-cli upscale --model art drawing.png               # enlarge with it
 repixel-cli models download fine-detail                   # the fine-detail model (8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB)
+repixel-cli models install-files general FILE FILE        # install a model from files downloaded in a browser (a failed download lists them)
 repixel-cli models folder                                 # where models download and install to, and models used from another folder
 repixel-cli models folder "/Volumes/Big/AI models"        # models go there from now on (shared with the other Craft apps)
 repixel-cli models folder --default                       # back to the default folder
@@ -129,7 +130,7 @@ Engine commands for enhancement:
   (`folder`), the memory it needs (`memory`)
   and this computer's (`memory_here`), why it cannot be installed here when it cannot (`refusal`, which the download
   is refused with), and a tile's typical time on an Apple M4 with the preparing its first run adds
-  (`seconds_per_tile`, `setup_seconds`). For `fine_detail`, `dust` and `faces` it adds `facts`, what the model is: `name`,
+  (`seconds_per_tile`, `setup_seconds`). For every model it gives `facts`, what the model is: `name`,
   `maker`, `parameters`, its `decoder` (`name`, `maker`, `parameters`), the `precision` RePixel keeps its weights in
   and the `published_precision` it converts them from, its `method`, `scales` and what its publisher says of its
   `training` data, each where known. The panel shows them in a window before the download (the facts on its Model
@@ -145,7 +146,16 @@ Engine commands for enhancement:
   without `accept_terms`; the upscale models have no terms to accept. A download of a model already under way is
   returned instead of a second one. The job's `output` is the model's name when it is installed. Downloads go into
   the models folder (`models.folder`); a download is refused at once while a chosen folder is missing, and while the
-  model is installed and in use from another folder, so it is never kept twice;
+  model is installed and in use from another folder, so it is never kept twice. When the files do not all arrive, the
+  failed job carries a `problem`: the `reason` (`site_not_found`, `redirected`, `blocked`, `no_answer`, `not_trusted`,
+  `proxy`, `interrupted` or `not_served`), the `site`, and the `files` still to come, each with its name, size, site and
+  `address`;
+- `models.install_files` (`{"model":"general","paths":["/Users/me/Downloads/realesr-general-x4v3.pth"]}`, with
+  `accept_terms` for the face model): installs a model from files downloaded in a browser, as a job of the same kind
+  and with the same checks as its download. A file is recognised by its size and SHA-256, whatever it is called, and
+  copied into the models folder. When files are missing the job fails with a `problem` whose `reason` is `wrong_file` or
+  `file_missing` and whose `files` are those still needed; the ones found are kept, so only the rest are given next.
+  Refused while the same model is downloading;
 - `models.folder`: where models download and install to:
   `{"result":"models_folder","folder":…,"default":…,"chosen":true|false,"missing":true|false,"elsewhere":[{"model":"Fine detail","folder":…,"bytes":…}]}`.
   `chosen` is false for the default folder (the one the shared AI layer suggests); `missing` says a chosen folder
