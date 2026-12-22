@@ -1,8 +1,9 @@
 # Model licensing
 
-Status of every model RePixel considers, as checked on 2026-11-24. **No model is approved for release yet.** A
-model becomes "supported" only when every item of the checklist in [model-support.md](model-support.md) holds;
-the code licence of a repository says nothing on its own about the weights.
+Status of every model RePixel offers or considers, as checked on 2026-11-24; rows added or checked later say so. RePixel
+offers ten of them as downloads (below). None meets every item of the checklist in
+[model-support.md](model-support.md) yet, and the code licence of a repository says nothing on its own about the
+weights.
 
 RePixel ships no weights. A person installs a weights file they have (`repixel-cli models install FILE`, or Image →
 Install Model… in the app); it is registered with the shared Craft AI client and kept in the shared models folder.
@@ -11,9 +12,11 @@ Install Model… in the app); it is registered with the shared Craft AI client a
 person, at their request, from its publisher's own pinned address, after showing its terms and, where the terms ask
 for it, after the person accepts them. The file is checked against its size and SHA-256 and kept in the person's
 models folder; RePixel never hosts, mirrors or bundles it. The shared AI client does the same for licence-gated
-models (Meta's SAM 3). Three models are offered this way: the face model ([Faces](#faces)), after its terms are
-accepted, and the General and Web photo upscale models
-([decision 0007](decisions/0007-upscale-models-downloaded-from-their-publishers.md)).
+models (Meta's SAM 3). Ten models are offered this way:
+- seven that enlarge: General, Photo, Photo's faster version, Web photo, Art, Text and Fine detail
+  ([decision 0007](decisions/0007-upscale-models-downloaded-from-their-publishers.md));
+- three that restore: Compression repair, Remove dust and scratches, and the face model ([Faces](#faces)), which alone
+  asks for its terms to be accepted first.
 
 **Development-only use (decided 2026-11-24, ended 2026-11-25 by the repository owner):** `realesr-general-x4v3` was
 used only to build and test the runner. Decision 0007 ends that: it is offered as a download from its publisher. It is

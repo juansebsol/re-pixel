@@ -68,8 +68,7 @@ Engine commands for enhancement settings:
 - `enhance.set_model` (`{"model":"general"}`, `photo`, `web_photo`, `art`, `text` or `fine_detail`): which model
   enhancements use. `fine_detail` is a generative model that draws new detail at 1×, 2× or 4× (the smallest that
   reaches the size asked for, chained beyond 4×); the slowest by far, about 40 s a 1024-px tile on an M4, on a Mac
-  with 16 GB. Results report the native `scale` it ran at and, for it, the `creativity`. The panel offers it once its
-  interface is built;
+  with 16 GB. Results report the native `scale` it ran at and, for it, the `creativity`;
 - `enhance.set_creativity` (`{"level":4}`, 0 to 8): how much new detail `fine_detail` draws, 0 closest to the picture
   (for text and faces), 4 by default; other models ignore it;
 - `enhance.estimate`: what enlarging the selected image would take: the model, its native `scale`, `passes` and
@@ -124,8 +123,9 @@ Engine commands for enhancement:
   `GFPGANv1.4.pth` with `face_detection_yunet_2023mar.onnx` beside it the face model; the result says which), and
   `models.status`, which reports each model (`upscale`, `web_photo`, `faces`) and where it runs
   (`"devices": "Metal GPU"`);
-- `models.terms` (`{"model":"faces"}`, or `general`, `web_photo`): each file the download fetches, its size, site and terms, and whether the
-  terms must be accepted (`{"result":"terms","files":[…],"bytes":…}`). For `fine_detail` and `dust` it adds `needs`: the free
+- `models.terms` (`{"model":"general"}`, `photo`, `photo_fast`, `web_photo`, `art`, `text`, `fine_detail`,
+  `compression`, `dust` or `faces`): each file the download fetches, its size, site and terms, and whether the terms
+  must be accepted (`{"result":"terms","files":[…],"bytes":…}`). For `fine_detail` and `dust` it adds `needs`: the free
   disk the install needs while it converts (`disk`), what is free (`disk_free`) on the disk of the models folder
   (`folder`), the memory it needs (`memory`)
   and this computer's (`memory_here`), why it cannot be installed here when it cannot (`refusal`, which the download
@@ -140,7 +140,7 @@ Engine commands for enhancement:
   is queued;
 - `models.status`: `{"models":{"general":…,"photo":…,"photo_fast":…,"web_photo":…,"art":…,"text":…},"faces":…,"denoise":true|false,"compression":…,"dust":…}`,
   each an availability (`"status":"ready"` with the model and devices, or `"unavailable"` with the reason);
-- `models.download` (`{"model":"general"}`, `web_photo`, `art`, `text`, `compression`, `dust`, or `{"model":"faces","accept_terms":true}`):
+- `models.download` (the same models; the face model with `{"model":"faces","accept_terms":true}`):
   downloads a model from its publishers as a background job (`"kind":"download"`, named after the model, progress in
   KiB, no image), checks each file's size and SHA-256, converts and installs it. The face model's download is refused
   without `accept_terms`; the upscale models have no terms to accept. A download of a model already under way is

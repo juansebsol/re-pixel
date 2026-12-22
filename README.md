@@ -36,7 +36,7 @@ compressed for this example (`samples/sample-compressed.jpg`). These screenshots
 
 ## Features
 
-- **Six upscaling models** for photos, web images, art, text and generative detail ([below](#models)).
+- **Ten AI models:** seven enlarge photos, web images, art and text, and three restore ([below](#models)).
 - **Restoration:** face restoration, compression repair, denoise and sharpen.
 - **Dust and scratches:** removed from scanned film and prints, changing only the damaged pixels.
 - **Any output size:** a scale factor, or an exact width or height.
@@ -50,17 +50,33 @@ compressed for this example (`samples/sample-compressed.jpg`). These screenshots
 
 ## Models
 
-| Model | Best for | Scale |
-|---|---|---|
-| General | Slightly soft photos; small and fast | 4× |
-| Photo | Fur, foliage and landscapes; noisy or compressed photos | 4× |
-| Web photo | Downscaled, recompressed images from the web | 4× |
-| Art | Drawings, anime and cartoons | 4× |
-| Text | Screenshots and scans | 2× |
-| Fine detail | Generative: draws new detail. Slow, and an 8.1 GB download | 1×, 2×, 4× |
+RePixel uses ten models and ships none of them. Each one downloads from its publisher inside the app, under its own
+licence ([model licensing](docs/model-licensing.md), [model support](docs/model-support.md)).
 
-RePixel ships no model. Each one downloads from its publisher inside the app, under its own licence
-([model licensing](docs/model-licensing.md), [model support](docs/model-support.md)).
+**Enlarge**
+
+| In RePixel | Model | Best for | Download | Licence |
+|---|---|---|---|---|
+| General | [Real-ESRGAN General v3](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and others | Slightly soft photos; small and fast | 10 MB | BSD-3-Clause (code) |
+| Photo | [4xBHI DAT2 real](https://huggingface.co/Phips/4xBHI_dat2_real) by Philip Hofmann | Fur, foliage and landscapes; noisy or compressed photos | 140 MB | CC-BY-4.0 |
+| Photo, faster version | [Real-ESRGAN x4plus](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and others | The same photos in about half the time, softer | 67 MB | BSD-3-Clause (code) |
+| Web photo | [4xNomosWebPhoto RealPLKSR](https://huggingface.co/Phips/4xNomosWebPhoto_RealPLKSR) by Philip Hofmann | Downscaled, recompressed images from the web | 30 MB | CC-BY-4.0 |
+| Art | [Real-ESRGAN Anime v3](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and others | Drawings, anime and cartoons | 3 MB | BSD-3-Clause (code) |
+| Text | [2x Text2HD RealPLKSR](https://github.com/starinspace/StarinspaceUpscale) by asterixcool | Screenshots and scans | 30 MB | CC-BY-SA-4.0 |
+| Fine detail | [Kandinsky ImageSR 2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) by Kandinsky Lab | Generative: draws new detail; slow | 8.1 GB | MIT; its VAE Apache-2.0 |
+
+**Restore**
+
+| In RePixel | Model | What it does | Download | Licence |
+|---|---|---|---|---|
+| Restore faces | [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN) by TencentARC, with [YuNet](https://github.com/opencv/opencv_zoo) by Shiqi Yu to find the faces | Rebuilds blurred faces; features can change a little | 349 MB | None stated for GFPGAN's weights; YuNet MIT |
+| Compression repair | [1xDeJPG RealPLKSR](https://github.com/Phhofm/models/releases/tag/1xDeJPG_realplksr_otf) by Philip Hofmann | Removes JPEG blocks and ringing before enlarging | 29 MB | CC-BY-4.0 |
+| Remove dust and scratches | [FLUX.2 \[klein\] 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) by Black Forest Labs, in 4 bits | Generative: cleans scanned film and prints; slow | 2.6 GB | Apache-2.0 |
+
+- **Photo** runs its detailed model unless Photo model is set to Faster in Preferences.
+- **Denoise** uses a second file that comes with General. **Sharpen** uses no model.
+- **Licences:** Real-ESRGAN's and GFPGAN's publishers state no separate terms for their weights. GFPGAN was trained on a
+  collection licensed for non-commercial use only, so RePixel shows its terms and asks you to accept them first.
 
 Models go into `ArtCraft/models` in your user settings folder, on the system drive. To keep them on another disk,
 choose a folder in Preferences → Models (or `repixel-cli models folder DIR`). The other Craft apps use the same

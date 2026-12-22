@@ -1,11 +1,11 @@
 # Model support
 
-**No model is supported for release yet.** Two models run for development (`realesr-general-x4v3`, "General",
-and `4xNomosWebPhoto_RealPLKSR`, "Web photo"; see [model-licensing.md](model-licensing.md)). Each is its own tool
-of the shared client, installed and chosen on its own; until the chosen one is installed RePixel reports it as
-unavailable, with the shared client's reason.
+RePixel offers ten models: seven that enlarge and three that restore. Each is its own tool of the shared client,
+downloaded from its publisher and installed on its own ([model-licensing.md](model-licensing.md)). Until a model is
+installed RePixel reports it as unavailable, with the shared client's reason.
 
-A model is supported only when every item below is true and recorded here:
+The checklist below is what every model is measured against. No model meets all of it yet; the table says where each one
+stands.
 
 1. Its code and weight licences are reviewed and allowed ([model-licensing.md](model-licensing.md)).
 2. Its weights come from the upstream publisher (or a documented conversion of them), pinned by revision and
@@ -18,14 +18,14 @@ A model is supported only when every item below is true and recorded here:
 6. Its behaviour on each claimed hardware backend is measured, and a CPU fallback is disclosed as such.
 7. Cancellation and failure behaviour are known and tested.
 
-| Preset | Model | Native scale | Status |
+| In RePixel | Model | Native scale | Status |
 |---|---|---|---|
-| Fast | `realesr-general-x4v3` (SRVGGNetCompact) | 4× | **runs, downloadable** (items 2–7 hold; item 1: decision 0007) |
+| General | `realesr-general-x4v3` (SRVGGNetCompact) | 4× | **runs, downloadable** (items 2–7 hold; item 1: decision 0007) |
 | Web photo | `4xNomosWebPhoto_RealPLKSR` (RealPLKSR) | 4× | **runs, downloadable**, graphics card only (item 3 does not hold; items 1 and 5 are partial, below) |
 | Photo | `4xBHI_dat2_real` (DAT, a transformer: 6 groups of 6 blocks, window and channel attention) | 4× | **runs, downloadable**, graphics card only; tiles of 256 × 256 at most, blended across 32 pixels (its channel attention sees the whole tile). Item 5 holds: within 1/255 of the author's ONNX export of `4xRealWebPhoto_v4_dat2` (the same network) run by rten, on a 72 × 56 picture that exercises the padding and the shifted windows. About three times as slow as `RealESRGAN_x4plus`, which it replaced on 2026-11-27 |
 | Photo, faster (Preferences) | `RealESRGAN_x4plus` (RRDBNet, 23 blocks) | 4× | **runs, downloadable**, graphics card only; the photo model's faster version, chosen in Preferences (Photo model: Faster). Tiles of 384 × 384 at most, blended across 32 pixels. Item 5 is partial: checked by eye, not against an independent runtime. About twice as fast as the detailed photo model, softer |
-| Natural | `RealESRGAN_x2plus` (RRDBNet) | 2× | candidate after the first model |
-| Illustration | `RealESRGAN_x4plus_anime_6B` (RRDBNet, 6 blocks) | 4× | candidate after the first model |
+| Natural | `RealESRGAN_x2plus` (RRDBNet) | 2× | not in RePixel; candidate |
+| Illustration | `RealESRGAN_x4plus_anime_6B` (RRDBNet, 6 blocks) | 4× | not in RePixel; candidate |
 | Art | `realesr-animevideov3` (SRVGGNetCompact, 16 layers) | 4× | **runs, downloadable**, on the graphics card or the processor (the General model's runners, which read the network's size from the file) |
 | Text | `2x_Text2HD_v.1-RealPLKSR` (RealPLKSR) | 2× | **runs, downloadable**, graphics card only; made for blurry, low-quality text: on clean screenshots it adds a slight texture the General model does not |
 | Compression repair | `1xDeJPG_realplksr_otf` (RealPLKSR) | 1× | **runs, downloadable**, graphics card only; a pass before enlarging, blended with the original by its strength |
@@ -33,7 +33,8 @@ A model is supported only when every item below is true and recorded here:
 | Fine detail (generative) | Kandinsky ImageSR 2.0 (one-step diffusion transformer, 3.96 B parameters, FLUX.1-schnell's VAE) | 1×, 2×, 4× | **in the app since 0.1.5** ([design/kandinsky-imagesr.md](design/kandinsky-imagesr.md)): its runner (`repixel-upscale-diffusion`) is built and matches the publisher's pipeline within 46–50 dB, and its tool installs (downloaded, converted to RePixel's 4.2 GB 8-bit file, registered); it runs through the engine's commands, `repixel-cli upscale --model fine-detail` and the panel ("Fine detail", its strength "New detail" from Faithful to Inventive, its download behind a window that shows the disk, memory and time it needs); about 40 s per 1024-px tile, sustained, on an Apple M4 (transformer in 8 bits on Candle, VAE on Burn), 8.5–9 GB at peak, and about 1 minute more for the first tile after the app starts; graphics card only, 16 GB of memory at least. **On Windows since 2026-12-09** ([progress](progress/2026-12-09-fine-detail-on-pcs.md)): the same 8-bit file on Burn over Vulkan, taking turns with the VAE on the card; a graphics card with at least 4 GB of its own memory (8 GB until 2026-12-11) and 16 GB of memory in the PC, checked before the download (a card whose memory cannot be read only once the person accepts the risk); on an RTX 3070, 44–47 s per tile and 124 s for the first, with 7.1 GB of the card at peak on the first tile and 5.5 GB after it before 2026-12-11; tested on that card only. **Cards with 4 GB since 2026-12-11, in 0.4.0** ([progress](progress/2026-12-11-fine-detail-4gb-card.md), [on the RTX 3070](progress/2026-12-11-fine-detail-4gb-card-on-the-rtx-3070.md)): the transformer goes to the card a block at a time and the VAE makes its large layers in strips, about 2.5 GB of Burn's memory at peak (measured through Burn on an M4); on the RTX 3070 a tile holds at most 2.61 GB of the card after the first, at the same 45 s, and the first tile briefly reaches 4.61 GB; with all but 3.3 GB of the card held by another program, a run finishes with no error; not yet tried on a real 4 GB card. Refused on Linux (not tested). It draws detail the picture never had |
 | Remove dust and scratches (generative) | FLUX.2 [klein] 4B in 4 bits (two diffusion steps, 3.88 B parameters, with its VAE) | 1× | **in the app since 0.5.0** ([design/dust-and-scratches.md](design/dust-and-scratches.md)): a pass before enlarging, or alone, that keeps only the places it cleaned; its runner matches Diffusers' pipeline at 53–54 dB with the published files; 17–18 s per 768-px tile on an Apple M5 Pro, 3.8 GB of graphics memory at peak, 2.0 GB where it takes turns; graphics card only, 16 GB of memory at least, and on Windows a card with 4 GB of its own (it ran on an RTX 3070 with 8 GB, not timed); refused on Linux (not tested) |
 
-Preset names are RePixel's own descriptive words; checkpoints differ in architecture and are added one at a time.
+The names in the first column are RePixel's own descriptive words; checkpoints differ in architecture and are added one
+at a time.
 
 ## `realesr-general-x4v3` on the checklist
 

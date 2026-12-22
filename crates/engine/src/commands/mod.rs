@@ -538,7 +538,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         id: "models.download",
-        summary: "Download a model (general, web_photo, art, text, compression, dust or faces) from its publisher and install it, in the background; the face model's terms must be accepted, and on a PC whose graphics card's memory cannot be read the fine-detail and dust models' risk (accept_unread_card)",
+        summary: "Download a model (general, photo, photo_fast, web_photo, art, text, fine_detail, compression, dust or faces) from its publisher and install it, in the background; the face model's terms must be accepted, and on a PC whose graphics card's memory cannot be read the fine-detail and dust models' risk (accept_unread_card)",
         kind: CommandKind::Change,
         args: Some(r#"{"model": "faces", "accept_terms": true}"#),
         needs_selection: false,
