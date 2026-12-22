@@ -42,7 +42,8 @@ repository **to the shared contract**, in crates meant to move upstream unchange
   of [design/kandinsky-imagesr.md](design/kandinsky-imagesr.md)).
 - `repixel-tiling` (L1): overlapped tile plans and exact reassembly, model-independent; since 2026-12-06 also
   quarter-overlapping windows blended by a boundary-aware Hann window, as Kandinsky ImageSR's pipeline tiles, for any
-  model that takes one tile size (`TileRunner::windows` in `repixel-enhancement`).
+  model that takes one tile size (`TileRunner::windows` in `repixel-enhancement`). Unlike that pipeline,
+  `repixel-enhancement` takes the model's tint off each tile first (`TileRunner::tints_tiles`).
 - `repixel-inference` (L2) registers both runners with the shared client's engine registry
   (`ProviderFactory::register_engines`), describes the tool as a catalogue `Feature` with two `NativeRoute`s (Burn on
   the graphics card first, Candle on the processor), and installs a weights file for both through the shared

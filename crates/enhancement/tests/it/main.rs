@@ -2,7 +2,9 @@
 //! failures and an unready model are reported, never papered over.
 
 use repixel_core::{Dimensions, ScaleRequest, SourceDetail};
-use repixel_enhancement::{Cleaned, EnhanceError, Picture, RunningTile, TilePoll, TileRunner, Windows, detail_scale, remove_dust, upscale, workload};
+use repixel_enhancement::{
+    Cleaned, EnhanceError, Picture, RunningTile, TileOptions, TilePoll, TileRunner, Windows, WithOptions, detail_scale, remove_dust, upscale, workload,
+};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -53,6 +55,33 @@ fn drawing_model(rgb: &[u8], w: u32, h: u32, scale: u32) -> Vec<u8> {
     out
 }
 
+/// A stand-in for a model that draws fine detail and tints each tile: every pixel becomes a block of `scale × scale`,
+/// with a checkerboard of 12 levels up and down over it, and the whole tile is shifted by `tint`.
+fn tinting_model(rgb: &[u8], w: u32, h: u32, scale: u32, tint: impl Fn([u8; 3]) -> [i32; 3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * scale * h * scale * 3) as usize);
+    for oy in 0..h * scale {
+        for ox in 0..w * scale {
+            let i = ((oy / scale * w + ox / scale) * 3) as usize;
+            let pixel = [rgb[i], rgb[i + 1], rgb[i + 2]];
+            let detail = if (ox + oy) % 2 == 0 { 12 } else { -12 };
+            let tint = tint(pixel);
+            out.extend([0, 1, 2].map(|c| (i32::from(pixel[c]) + detail + tint[c]).clamp(0, 255) as u8));
+        }
+    }
+    out
+}
+
+/// What a [`Fake`] that tints its tiles does.
+#[derive(Clone, Copy, PartialEq)]
+enum Tint {
+    /// Draws its detail and tints nothing.
+    None,
+    /// Shifts each tile by its own amount, up to 20 levels.
+    EachTile,
+    /// Shifts red things, and nothing else.
+    Red,
+}
+
 struct Fake {
     radius: u32,
     scale: u32,
@@ -74,6 +103,10 @@ struct Fake {
     generative: bool,
     /// Runs [`drawing_model`] instead of [`box_model`].
     draws: bool,
+    /// Runs [`tinting_model`] instead, and says that it tints its tiles.
+    tint: Option<Tint>,
+    /// Gives a tile's pixels one byte short.
+    short: bool,
 }
 
 impl Fake {
@@ -92,6 +125,8 @@ impl Fake {
             several: None,
             generative: false,
             draws: false,
+            tint: None,
+            short: false,
         }
     }
 }
@@ -157,11 +192,31 @@ impl TileRunner for Fake {
         !self.generative
     }
 
+    fn tints_tiles(&self) -> bool {
+        self.tint.is_some()
+    }
+
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
         let n = self.started.fetch_add(1, Ordering::SeqCst);
         self.sizes.lock().unwrap().push((w, h));
         let scale = self.several.map_or(self.scale, |side| side / w.max(1));
-        let out = if self.draws { drawing_model(&rgb, w, h, scale) } else { box_model(&rgb, w, h, i64::from(self.radius), scale) };
+        let each = [37, 53, 71].map(|step| (n as i32 * step + step) % 41 - 20);
+        let mut out = match self.tint {
+            Some(tint) => tinting_model(&rgb, w, h, scale, |pixel| match tint {
+                Tint::None => [0; 3],
+                Tint::EachTile => each,
+                Tint::Red => {
+                    if pixel[0] > 150 {
+                        [30, -30, -30]
+                    } else {
+                        [0; 3]
+                    }
+                }
+            }),
+            None if self.draws => drawing_model(&rgb, w, h, scale),
+            None => box_model(&rgb, w, h, i64::from(self.radius), scale),
+        };
+        out.truncate(out.len() - usize::from(self.short));
         Ok(Box::new(FakeTile { out: Some((out, w * scale, h * scale)), polls: self.polls, failed: self.fail_at == Some(n) }))
     }
 }
@@ -324,6 +379,59 @@ fn a_picture_smaller_than_a_window_is_padded_runs_once_and_comes_back_at_its_siz
     let whole = box_model(&padded, 24, 24, 2, 2);
     let cropped: Vec<u8> = (0..18).flat_map(|y| whole[y * 48 * 3..(y * 48 + 40) * 3].to_vec()).collect();
     assert_eq!(rgb_of(&out.rgba), cropped);
+}
+
+/// A smooth green background with a red square, `x` from 130 to 170 and `y` from 80 to 120.
+fn red_on_green(w: u32, h: u32) -> Vec<u8> {
+    let pixel = |x: u32, y: u32| {
+        if (130..170).contains(&x) && (80..120).contains(&y) { [200, 60, 60, 255] } else { [80 + (x / 8) as u8, 130, 60 + (y / 8) as u8, 255] }
+    };
+    (0..h).flat_map(|y| (0..w).flat_map(move |x| pixel(x, y))).collect()
+}
+
+#[test]
+fn a_model_that_tints_each_tile_differently_leaves_no_tint_and_keeps_its_detail() {
+    let (w, h) = (300, 200);
+    let px = red_on_green(w, h);
+    let picture = Picture { dimensions: Dimensions::new(w, h).unwrap(), rgba: &px };
+    // Every scale, a second pass over the first one's output, and a picture smaller than a window (1× of 400).
+    for (factor, detail, side) in [(1.0, 1, 256), (2.0, 1, 256), (4.0, 1, 256), (4.0, 2, 256), (4.0, 3, 256), (1.0, 1, 400)] {
+        let draw = |tint| {
+            let fake = Fake { several: Some(side), generative: true, tint: Some(tint), ..Fake::new(0, 4, u64::from(side)) };
+            let detail = if detail == 1 { SourceDetail::Full } else { SourceDetail::Shrink { factor: detail } };
+            // As the app runs a model: with the job's options around it.
+            let runner = WithOptions::new(&fake, TileOptions::default());
+            upscale(&runner, picture, ScaleRequest::Factor { factor }, detail, &AtomicBool::new(false), &mut |_, _| {}).unwrap()
+        };
+        let (untinted, tinted) = (draw(Tint::None), draw(Tint::EachTile));
+        // The tints are up to 20 levels; the drawn detail stands 24 levels from one pixel to the next.
+        let worst = tinted.rgba.iter().zip(&untinted.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 2, "{factor}× from 1/{detail}, tiles of {side}: {worst} levels from the drawing without tints");
+        assert!((0..64).all(|x| tinted.rgba[x * 4].abs_diff(tinted.rgba[x * 4 + 4]) > 12), "{factor}× from 1/{detail}: the drawn detail is kept");
+    }
+}
+
+#[test]
+fn taking_the_tint_off_a_subject_leaves_the_background_away_from_it_alone() {
+    let (w, h) = (300, 200);
+    let px = red_on_green(w, h);
+    let draw = |tint| {
+        let fake = Fake { several: Some(256), tint: Some(tint), ..Fake::new(0, 4, 256) };
+        run(&fake, w, h, &px, ScaleRequest::Factor { factor: 4.0 }).unwrap().rgba
+    };
+    let (untinted, tinted) = (draw(Tint::None), draw(Tint::Red));
+    // Interpolating between cells of 64 output pixels reaches a cell and a half past the subject: 24 source pixels.
+    let near = |x: u32, y: u32| (130 - 24..170 + 24).contains(&(x / 4)) && (80 - 24..120 + 24).contains(&(y / 4));
+    let away = (0..h * 4).flat_map(|y| (0..w * 4).map(move |x| (x, y))).filter(|(x, y)| !near(*x, *y));
+    let bled = away.filter(|(x, y)| (0..3).any(|c| tinted[((y * w * 4 + x) * 4) as usize + c] != untinted[((y * w * 4 + x) * 4) as usize + c])).count();
+    assert_eq!(bled, 0, "background pixels away from the subject that took its tint");
+}
+
+#[test]
+fn a_tile_with_missing_pixels_is_an_error() {
+    let px = red_on_green(300, 200);
+    let fake = Fake { several: Some(256), tint: Some(Tint::None), short: true, ..Fake::new(0, 4, 256) };
+    assert!(run(&fake, 300, 200, &px, ScaleRequest::Factor { factor: 4.0 }).is_err());
 }
 
 #[test]

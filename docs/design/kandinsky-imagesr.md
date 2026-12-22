@@ -30,7 +30,8 @@ revision `44f95143faaac940723baba66e82ad01e8f0cba7`:
   0.05 at ×1, 0.15 at ×2 and 0.244 at ×4. Lower levels keep fine text and existing detail.
 - **Tiles**: 1024-px output tiles with 25% overlap, blended by Hann windows that do not fade at the picture's
   border. The publisher's pipeline pads inputs smaller than a tile by repeating their edge, then crops them; RePixel
-  mirrors 4 pixels past the edge before repeating (#33).
+  mirrors 4 pixels past the edge before repeating (#33). The publisher's pipeline blends the tiles as the model draws
+  them; RePixel first brings each one back to its input's colours ([Tint](#tint)).
 - **Files**:
   - `transformer/diffusion_pytorch_model.safetensors`: 7 929 931 224 bytes, SHA-256 `ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af`.
   - `vae/diffusion_pytorch_model.safetensors`: 167 666 902 bytes, SHA-256 `f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3`.
@@ -323,6 +324,31 @@ window before the download):
   ([progress note](../progress/2026-12-06-view-bar-tab.md)): Tab now reaches the slider. The slider takes the arrows
   once it has focus; a click on it moves its value but does not focus it.
 
+## Tint
+
+Added on 2026-12-22 ([issue 17](https://github.com/juansebsol/re-pixel/issues/17)). The model shifts the colours of a
+whole tile, by an amount that depends on what the tile shows. The blend fades one tile's shift into the next, so smooth
+backgrounds showed the tiles as large, soft-edged rectangles.
+
+- **It is the model's own.** The publisher's reference tiles in `crates/upscale-diffusion/tests/it/reference/` have it
+  too: at 4× they are 4.5–6.7 levels darker than their input at New detail 4, and 7.1–12.8 at New detail 8. RePixel's
+  tiles are within 0.3–0.7 levels of the publisher's on average (step 2).
+- **The correction** (`crates/enhancement/src/tint.rs`) runs on each tile before the blend, for a model that answers
+  `TileRunner::tints_tiles`; Fine detail is the only one.
+  - The tile and its output are cut into the same cells, 64 output pixels wide. The change in each cell's mean colour
+    is the tint there. It is interpolated linearly between the cells' centres and subtracted.
+  - Detail finer than a cell averages out in the means, so it stays as drawn. Changes of colour or brightness wider
+    than a cell go back to the input's, whether they were tint or drawn.
+- **Not one shift per tile.** The tint also varies inside a tile, between a subject and its background. Correcting each
+  tile's mean colour only raised the largest step across a join on a portrait from 2.2 to 3.9 levels.
+- **Not smoothed.** Smoothing the cells before interpolating carries a subject's tint into the background beside it, and
+  so do cells of 128 pixels. Cells of 32 take off more of what the model drew.
+- **Its cost.** On a very heavily compressed JPEG, some of the source's faint colour blotches come back: they are wider
+  than a cell, so the correction cannot tell the model's repair of them from a tint.
+- **The runner is unchanged,** so its tiles are still compared with the publisher's.
+
+The measurements are in the [progress note](../progress/2026-12-22-fine-detail-tint.md).
+
 ## How it fits RePixel
 
 - **A model of its own in the panel's list**, under a name in our own words (never the model's or the publisher's name
@@ -362,6 +388,7 @@ window before the download):
 
 - `repixel-tiling`'s `Blend` gains a Hann window that keeps full weight at the picture's border, next to today's
   linear fade.
+- Each tile is brought back to its input's colours before it is blended ([Tint](#tint)).
 - Tiles are 1024 output pixels with a stride of 768. Each tile's input is enlarged by bicubic (PyTorch's, A = −0.75)
   before encoding; that is the model's contract, not a choice.
 - Pictures smaller than a tile are padded by repeating their edge, after 4 mirrored pixels, and cropped after.
