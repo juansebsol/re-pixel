@@ -17,7 +17,7 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
 | [3](#3-a-background-mode-that-leaves-room-for-other-programs) | A background mode that leaves room for other programs | Graphics cards | 2026-12-11, Reddit | New |
 | [4](#4-a-flatpak-for-linux) | A Flatpak for Linux | Linux | 2026-12-11 | Planned |
 | [5](#5-choose-where-models-are-installed) | Choose where models are installed | Models | by many people | Shipped in 0.4.0 |
-| [6](#6-remove-dust-and-scratches-from-film-scans) | Remove dust and scratches from film scans | Restoration | 2026-12-12, [GitHub #13](https://github.com/juansebsol/re-pixel/issues/13) | Built |
+| [6](#6-remove-dust-and-scratches-from-film-scans) | Remove dust and scratches from film scans | Restoration | 2026-12-12, [GitHub #13](https://github.com/juansebsol/re-pixel/issues/13) | Shipped in 0.5.0 |
 | [7](#7-keep-the-original-files-date) | Keep the original file's date | Export | 2026-12-14, [GitHub #19](https://github.com/juansebsol/re-pixel/issues/19) | New |
 | [8](#8-cuda-on-nvidia-graphics-cards) | CUDA on NVIDIA graphics cards | Graphics cards | 2026-12-13, [GitHub #16](https://github.com/juansebsol/re-pixel/issues/16) | New |
 | [9](#9-save-settings-as-named-presets) | Save settings as named presets | Settings | 2026-12-20 | New |
@@ -111,7 +111,7 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
   ([design](design/dust-and-scratches.md)). It runs before enlarging, or alone, when the picture keeps its size and every
   other pixel.
 - **Code:** `crates/enhancement/src/dust.rs`, `crates/upscale-diffusion/src/klein/` and the `enhance.set_dust` command.
-- **Status:** Built on 2026-12-21, not yet in a release.
+- **Status:** Shipped in 0.5.0.
 
 ## 7. Keep the original file's date
 

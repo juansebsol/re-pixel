@@ -87,7 +87,8 @@ The two ways give the same picture but for rounding: 1,134 pixels of a 4-tile pi
 ## Requirements
 
 As Fine detail: Apple silicon with 16 GB of memory, or a Windows PC with 16 GB and a graphics card with 4 GB of its own.
-Linux is refused as untested. The memory figures above were measured on a Mac; no PC has run it.
+Linux is refused as untested. The figures above were measured on a Mac. On Windows it has run on one PC, with an NVIDIA
+RTX 3070 (8 GB); its speed and memory there were not measured.
 
 ## Limits
 

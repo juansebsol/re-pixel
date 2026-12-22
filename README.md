@@ -101,6 +101,7 @@ what is missing.
 | Apple M4 | Fine detail | About 40 s per 1024-px tile |
 | Apple M5 Pro | Remove dust and scratches | About 18 s per 768-px tile, about 22 minutes for a 24-megapixel scan |
 | Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Fine detail | About 45 s per 1024-px tile, 80 s for the first. Same speed with available VRAM limited to that of a 4 GB card; not yet tested on a 4 GB card |
+| Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Remove dust and scratches | Runs; not timed yet |
 | Linux, KDE on Wayland | The app | Runs; models not measured yet |
 | Linux, AMD Radeon RX 7900 XT (community test) | Fine detail | 410 × 531 → 1640 × 2124 (4×) in 429 s |
 
