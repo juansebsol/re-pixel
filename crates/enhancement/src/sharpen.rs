@@ -12,7 +12,7 @@ const SIGMA: f32 = 1.0;
 const MAX_GAIN: f32 = 1.5;
 
 /// A normalised Gaussian of `sigma`, three deviations each side.
-fn kernel(sigma: f32) -> Vec<f32> {
+pub(crate) fn kernel(sigma: f32) -> Vec<f32> {
     let radius = (3.0 * sigma).ceil() as i32;
     let weights: Vec<f32> = (-radius..=radius).map(|x| (-(x * x) as f32 / (2.0 * sigma * sigma)).exp()).collect();
     let sum: f32 = weights.iter().sum();

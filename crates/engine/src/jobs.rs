@@ -3,7 +3,7 @@
 //! they were asked for. The engine sends work in and reads updates out with
 //! [`crate::Engine::poll`]; nothing here touches the engine's state.
 
-use repixel_core::{ImageId, JobId, ScaleRequest, UpscaleModel};
+use repixel_core::{DustRemoval, ImageId, JobId, ScaleRequest, UpscaleModel};
 use repixel_enhancement::{FaceRestorer, Picture, TileRunner};
 use repixel_image_io::{DisplayImage, ImportLimits};
 use std::collections::BTreeMap;
@@ -47,6 +47,9 @@ pub(crate) struct EnhanceTask {
     pub expected: Option<Timing>,
     /// The compression repair's strength (0 to 1) before enlarging; `None` when it is off.
     pub repair: Option<f32>,
+    /// Whether dust and scratches are removed first, or alone, and what a tile of it takes when known.
+    pub dust: DustRemoval,
+    pub dust_expected: Option<Timing>,
     /// The part of the source that is enhanced, in the turned picture's pixels; the whole source when `None`.
     pub crop: Option<repixel_core::Region>,
     /// How the source is turned and mirrored before it is cropped.
@@ -93,6 +96,8 @@ pub(crate) enum Update {
         detail: u32,
         passes: u32,
         faces: u32,
+        /// What removing dust and scratches did, when it was on.
+        dust: Option<Dusted>,
         crop: Option<repixel_core::Region>,
         orientation: repixel_core::Orientation,
         straighten: repixel_core::Straighten,
@@ -159,6 +164,7 @@ pub(crate) struct Runners {
     pub upscalers: BTreeMap<UpscaleModel, Arc<dyn TileRunner>>,
     pub faces: Option<Arc<dyn FaceRestorer>>,
     pub repair: Option<Arc<dyn TileRunner>>,
+    pub dust: Option<Arc<dyn TileRunner>>,
 }
 
 impl Worker {
@@ -256,7 +262,135 @@ fn run(work: Work, runners: &Runners, report: &Sender<Update>, waker: Option<&Wa
     send(update);
 }
 
+/// What removing dust and scratches did to a picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Dusted {
+    /// How many pixels changed.
+    pub pixels: u64,
+    /// The first tile's seconds (with any preparing), and the mean of the others, when there were.
+    pub first_tile_seconds: Option<f32>,
+    pub tile_seconds: Option<f32>,
+}
+
+/// Each tile's seconds as a run goes, for the time left and the estimate of the next run.
+struct Clock {
+    timed: Vec<f32>,
+    last: Instant,
+}
+
+impl Clock {
+    fn start() -> Self {
+        Clock { timed: Vec::new(), last: Instant::now() }
+    }
+
+    /// Notes that `done` tiles of `total` are done, and gives about how long the rest takes.
+    fn tick(&mut self, expected: Option<Timing>, done: u32, total: u32) -> Option<f32> {
+        if done as usize > self.timed.len() {
+            self.timed.push(self.last.elapsed().as_secs_f32());
+        }
+        self.last = Instant::now();
+        time_left(&self.timed, expected, done, total)
+    }
+
+    fn first(&self) -> Option<f32> {
+        self.timed.first().copied()
+    }
+
+    /// The mean of the tiles after the first.
+    fn mean(&self) -> Option<f32> {
+        (self.timed.len() > 1).then(|| self.timed.iter().skip(1).sum::<f32>() / (self.timed.len() - 1) as f32)
+    }
+}
+
+/// The task's picture as it is enhanced: turned first, then levelled, then only its crop. Everything after this sees that
+/// picture as the source.
+fn prepared(task: &EnhanceTask) -> Result<DisplayImage, String> {
+    let source = repixel_image_io::load_display(&task.path, &task.limits).map_err(|e| e.to_string())?;
+    let source = source.oriented(task.orientation).ok_or("the picture could not be turned")?;
+    let source = source.straightened(task.straighten).ok_or("the picture could not be straightened")?;
+    match task.crop {
+        Some(region) => source.cropped(region).ok_or_else(|| format!("the crop ({region}) reaches past the picture ({})", source.dimensions)),
+        None => Ok(source),
+    }
+}
+
+/// Why a job ended without a result.
+enum Stopped {
+    Cancelled,
+    Failed(String),
+}
+
+impl Stopped {
+    fn update(self, job: JobId) -> Update {
+        match self {
+            Stopped::Cancelled => Update::Cancelled { job },
+            Stopped::Failed(message) => Update::Failed { job, message },
+        }
+    }
+}
+
+/// `source` without its dust and scratches, the model's name, and what changed.
+fn cleaned(
+    job: JobId,
+    source: &DisplayImage,
+    task: &EnhanceTask,
+    runners: &Runners,
+    cancel: &AtomicBool,
+    send: &dyn Fn(Update),
+) -> Result<(DisplayImage, String, Dusted), Stopped> {
+    let failed = |message: &str| Stopped::Failed(message.to_owned());
+    let runner = runners.dust.as_deref().ok_or_else(|| failed("this build cannot remove dust and scratches"))?;
+    let model = runner.ready().map_err(Stopped::Failed)?;
+    let mut clock = Clock::start();
+    let mut progress = |done: u32, total: u32| {
+        let left = clock.tick(task.dust_expected, done, total);
+        send(Update::Progress { job, done, total, left });
+    };
+    let picture = Picture { dimensions: source.dimensions, rgba: &source.rgba };
+    let out = match repixel_enhancement::remove_dust(runner, picture, cancel, &mut progress) {
+        Ok(out) => out,
+        Err(repixel_enhancement::EnhanceError::Cancelled) => return Err(Stopped::Cancelled),
+        Err(e) => return Err(Stopped::Failed(format!("removing dust and scratches: {e}"))),
+    };
+    let image = DisplayImage::from_rgba(source.dimensions, out.rgba).ok_or_else(|| failed("the result's pixels do not match its size"))?;
+    Ok((image, model, Dusted { pixels: out.changed, first_tile_seconds: clock.first(), tile_seconds: clock.mean() }))
+}
+
+/// Removes dust and scratches and does nothing else: the picture keeps its size, and every other pixel stays as it was.
+fn clean_only(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, cancel: &AtomicBool, send: &dyn Fn(Update)) -> Update {
+    let started = Instant::now();
+    let source = match prepared(task) {
+        Ok(source) => source,
+        Err(message) => return Update::Failed { job, message },
+    };
+    match cleaned(job, &source, task, runners, cancel, send) {
+        Ok((result, model, dusted)) => Update::Enhanced {
+            job,
+            image,
+            result: Arc::new(result),
+            which: task.model,
+            model,
+            scale: 1,
+            creativity: None,
+            first_tile_seconds: None,
+            tile_seconds: None,
+            seconds: started.elapsed().as_secs_f32(),
+            detail: 1,
+            passes: 0,
+            faces: 0,
+            dust: Some(dusted),
+            crop: task.crop,
+            orientation: task.orientation,
+            straighten: task.straighten,
+        },
+        Err(stopped) => stopped.update(job),
+    }
+}
+
 fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, cancel: &AtomicBool, send: &dyn Fn(Update)) -> Update {
+    if task.dust == DustRemoval::Only {
+        return clean_only(job, image, task, runners, cancel, send);
+    }
     let Some(model) = runners.upscalers.get(&task.model).map(|r| r.as_ref()) else {
         return Update::Failed { job, message: "this build has no upscaler installed".to_owned() };
     };
@@ -269,26 +403,17 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
         (None, _) => None,
     };
     let started = Instant::now();
-    let source = match repixel_image_io::load_display(&task.path, &task.limits) {
-        Ok(s) => s,
-        Err(e) => return Update::Failed { job, message: e.to_string() },
+    let source = match prepared(task) {
+        Ok(source) => source,
+        Err(message) => return Update::Failed { job, message },
     };
-    // The picture is turned first, then only the crop is enhanced: everything after this sees the turned, cropped
-    // picture as the source.
-    let source = match source.oriented(task.orientation) {
-        Some(turned) => turned,
-        None => return Update::Failed { job, message: "the picture could not be turned".to_owned() },
-    };
-    let source = match source.straightened(task.straighten) {
-        Some(level) => level,
-        None => return Update::Failed { job, message: "the picture could not be straightened".to_owned() },
-    };
-    let source = match task.crop {
-        Some(region) => match source.cropped(region) {
-            Some(part) => part,
-            None => return Update::Failed { job, message: format!("the crop ({region}) reaches past the picture ({})", source.dimensions) },
+    // Dust and scratches go first, at the source's size, so nothing after this sharpens or enlarges them.
+    let (source, dusted) = match task.dust {
+        DustRemoval::First => match cleaned(job, &source, task, runners, cancel, send) {
+            Ok((clean, _, dusted)) => (clean, Some(dusted)),
+            Err(stopped) => return stopped.update(job),
         },
-        None => source,
+        DustRemoval::Off | DustRemoval::Only => (source, None),
     };
     // Compression repaired first, at the source's size, when it is on; its tiles count before the enlarging ones.
     let repaired = match (task.repair, runners.repair.as_deref()) {
@@ -305,17 +430,11 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
     };
     let picture = Picture { dimensions: source.dimensions, rgba: repaired.as_deref().unwrap_or(&source.rgba) };
     let mut tiles = 0;
-    // Each tile's seconds, for the estimate of the next run.
-    let mut timed: Vec<f32> = Vec::new();
-    let mut last = Instant::now();
+    let mut clock = Clock::start();
     let expected = task.expected;
     let mut progress = |done: u32, total: u32| {
         tiles = total;
-        if done as usize > timed.len() {
-            timed.push(last.elapsed().as_secs_f32());
-        }
-        last = Instant::now();
-        let left = time_left(&timed, expected, done, total);
+        let left = clock.tick(expected, done, total);
         send(Update::Progress { job, done, total, left })
     };
     let result = repixel_enhancement::upscale(runner, picture, task.request, task.detail, cancel, &mut progress).and_then(|mut out| {
@@ -343,13 +462,14 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
                 which: task.model,
                 scale: out.plan.native.get(),
                 creativity: task.creativity,
-                first_tile_seconds: timed.first().copied(),
-                tile_seconds: (timed.len() > 1).then(|| timed.iter().skip(1).sum::<f32>() / (timed.len() - 1) as f32),
+                first_tile_seconds: clock.first(),
+                tile_seconds: clock.mean(),
                 model: out.model,
                 seconds: started.elapsed().as_secs_f32(),
                 detail: out.detail,
                 passes: out.passes,
                 faces,
+                dust: dusted,
                 crop: task.crop,
                 orientation: task.orientation,
                 straighten: task.straighten,
@@ -394,6 +514,8 @@ mod tests {
                 creativity: None,
                 expected: None,
                 repair: None,
+                dust: DustRemoval::Off,
+                dust_expected: None,
                 crop: None,
                 orientation: repixel_core::Orientation::default(),
                 straighten: repixel_core::Straighten::default(),

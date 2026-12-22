@@ -4,7 +4,7 @@
 use craft::settings::{Location, SettingsStore};
 use craft::ui::shell::app::ShellApp as _;
 use craft::ui::testing::Fixture;
-use repixel_core::{ComparisonMode, Dimensions, ExportFormat, ExportSpec};
+use repixel_core::{ComparisonMode, Dimensions, DustRemoval, ExportFormat, ExportSpec};
 use repixel_engine::{Command, Engine, Services};
 use repixel_image_io::{DisplayImage, write_export};
 use repixel_ui_egui::commands::{AppCommands, EnhanceCommands, PanelCommands};
@@ -713,6 +713,70 @@ fn with_the_face_model_restore_faces_is_switched_on_from_the_panel() {
     assert_eq!(faces.map(|f| f.restore), Some(true));
     let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s == "Strength"));
     assert!(shown.iter().any(|t| t == "Strength"), "the strength shows once faces are restored: {shown:?}");
+}
+
+/// A stand-in dust model: it finds nothing to change.
+struct NoDust;
+
+impl repixel_enhancement::TileRunner for NoDust {
+    fn ready(&self) -> Result<String, String> {
+        Ok("Dust stand-in".into())
+    }
+
+    fn context(&self) -> u32 {
+        0
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        256 * 256
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn repixel_enhancement::RunningTile>, String> {
+        Ok(Box::new(Done(Some((rgb, w, h)))))
+    }
+}
+
+#[test]
+fn dust_alone_is_switched_on_from_the_panel_and_runs_without_an_enlarging_model() {
+    let (mut fixture, app) = window_over(Services::standard(None).with_dust(Arc::new(NoDust)), None);
+    let _picture = open_an_image(&mut fixture, &app);
+    let dust = |app: &Shared| app.borrow().as_ref().map(|a| a.engine().state().current().dust).unwrap();
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Dust and Scratches"));
+    open_section(&mut fixture, "Dust and Scratches");
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Dust stand-in"));
+    assert!(fixture.by_label("Change nothing else").is_none(), "the second choice waits for the first");
+    let remove = fixture.by_label("Remove dust and scratches").expect("the panel has the switch");
+    fixture.click(&remove).settle();
+    assert_eq!(dust(&app), DustRemoval::Only, "no enlarging model can run, so nothing else is asked for");
+    for expected in [DustRemoval::First, DustRemoval::Only] {
+        let only = fixture.by_label("Change nothing else").expect("then whether anything else happens");
+        fixture.click(&only).settle();
+        assert_eq!(dust(&app), expected);
+    }
+    run(&app, EnhanceCommands::Run);
+    let found_none = |t: &[String]| t.iter().any(|s| s.starts_with("40 \u{d7} 30") && s.contains("no dust or scratches found"));
+    let shown = settle_until(&mut fixture, found_none);
+    assert!(found_none(&shown), "the same size, and the result says nothing was found: {shown:?}");
+}
+
+#[test]
+fn without_the_dust_model_the_panel_offers_its_download_and_shows_what_it_needs_first() {
+    let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
+    let _picture = open_an_image(&mut fixture, &app);
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Dust and Scratches"));
+    open_section(&mut fixture, "Dust and Scratches");
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Download Dust Model")));
+    let label = shown.iter().find(|s| s.starts_with("Download Dust Model")).cloned().expect("its download is offered");
+    let button = fixture.by_label(&label).expect("the download is a button");
+    fixture.click(&button).settle();
+    let shown = texts(&fixture);
+    assert!(shown.iter().any(|t| t == "FLUX.2 [klein] 4B"), "the window names the model: {shown:?}");
+    assert!(shown.iter().any(|t| t == "Needs 16 GB"), "and the memory it needs: {shown:?}");
+    assert!(app.borrow().as_ref().is_some_and(|a| a.last_error().is_none() && a.engine().state().jobs.is_empty()), "nothing started");
 }
 
 /// One textured mesh the viewport painted: its texture, where it lies and where it is clipped.

@@ -12,8 +12,8 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use repixel_core::{
-    CropRatio, ExportFormat, ExportSpec, FaceRestore, JobId, JobState, JpegQuality, MAX_RATIO_SIDE, Orientation, PhotoVersion, Region, ScaleRequest,
-    SourceDetail, Straighten, UpscaleModel,
+    CropRatio, DustRemoval, ExportFormat, ExportSpec, FaceRestore, JobId, JobState, JpegQuality, MAX_RATIO_SIDE, Orientation, PhotoVersion, Region,
+    ScaleRequest, SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_engine::{COMMANDS, Command, DownloadModel, Engine, JobEntry, JobKind, Outcome, Services, UnreadCard};
 use repixel_inference::Inference;
@@ -112,6 +112,11 @@ enum Cmd {
         /// `models download compression` fetches).
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=100))]
         repair_compression: u8,
+        /// Remove dust spots, hairs and scratches, as on a scan of film (slow; needs the dust model, which
+        /// `models download dust` fetches): off; first, then enlarge the picture; or only, which does nothing else, so
+        /// the picture keeps its size and every other pixel, and the size, model, face and sharpening options do nothing.
+        #[arg(long, value_enum, default_value_t = DustArg::Off)]
+        dust: DustArg,
         /// Enlarge only this part of each image: its left and top edges and its width and height, in the picture's
         /// pixels once it is turned (`--rotate`, `--flip`).
         #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = parse_crop)]
@@ -158,8 +163,8 @@ enum ModelsCmd {
         /// Accept the model's terms (shown by `repixel-cli models terms`).
         #[arg(long)]
         accept_terms: bool,
-        /// Fine detail on a Windows PC whose graphics card's memory cannot be read: you say the card has at least
-        /// 4 GB of its own, and install and run Fine detail on it at your own risk. Remembered for that card.
+        /// Fine detail or the dust model on a Windows PC whose graphics card's memory cannot be read: you say the card
+        /// has at least 4 GB of its own, and install and run them on it at your own risk. Remembered for that card.
         #[arg(long)]
         accept_unread_card: bool,
     },
@@ -197,6 +202,10 @@ enum DownloadArg {
     Text,
     /// The compression-repair model (1xDeJPG RealPLKSR by Philip Hofmann, CC-BY-4.0; needs a graphics card).
     Compression,
+    /// The model that removes dust and scratches (FLUX.2 [klein] 4B in 4 bits by Black Forest Labs, Apache-2.0): about
+    /// 2.6 GB; a Mac with Apple silicon and 16 GB of memory, or a Windows PC with 16 GB of memory and a graphics card
+    /// with 4 GB of its own.
+    Dust,
     /// The face restorer (GFPGAN v1.4) and its face finder (YuNet).
     Faces,
     /// The fine-detail model (Kandinsky ImageSR 2.0 by Kandinsky Lab, MIT; its VAE Apache-2.0): about 8.1 GB fetched,
@@ -215,8 +224,26 @@ impl From<DownloadArg> for DownloadModel {
             DownloadArg::Art => DownloadModel::Art,
             DownloadArg::Text => DownloadModel::Text,
             DownloadArg::Compression => DownloadModel::Compression,
+            DownloadArg::Dust => DownloadModel::Dust,
             DownloadArg::Faces => DownloadModel::Faces,
             DownloadArg::FineDetail => DownloadModel::FineDetail,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DustArg {
+    Off,
+    First,
+    Only,
+}
+
+impl From<DustArg> for DustRemoval {
+    fn from(d: DustArg) -> Self {
+        match d {
+            DustArg::Off => DustRemoval::Off,
+            DustArg::First => DustRemoval::First,
+            DustArg::Only => DustRemoval::Only,
         }
     }
 }
@@ -360,6 +387,7 @@ fn main() -> ExitCode {
             sharpen,
             denoise,
             repair_compression,
+            dust,
             crop,
             crop_ratio,
             rotate,
@@ -391,6 +419,7 @@ fn main() -> ExitCode {
                 Command::EnhanceSetSharpen { amount: sharpen },
                 Command::EnhanceSetDenoise { amount: denoise },
                 Command::EnhanceSetCompression { amount: repair_compression },
+                Command::EnhanceSetDust { dust: dust.into() },
                 Command::EnhanceSetCreativity { level: creativity },
             ];
             let crop = match (crop, crop_ratio) {
@@ -456,7 +485,7 @@ fn upscale(engine: &mut Engine, files: Vec<PathBuf>, setup: Vec<Command>, prepar
             return status;
         }
         // Before a slow model's run, what it will take, once the image is turned and cropped.
-        if engine.state().images.iter().any(|i| i.id == id && i.settings.model == UpscaleModel::FineDetail)
+        if engine.state().images.iter().any(|i| i.id == id && (i.settings.model == UpscaleModel::FineDetail || i.settings.dust != DustRemoval::Off))
             && engine.execute(Command::ImageSelect { id }).is_ok()
             && let Ok(estimate) = engine.execute(Command::EnhanceEstimate)
         {
@@ -640,8 +669,15 @@ fn text(outcome: &repixel_engine::Outcome) -> String {
                 .join("\n")
         }
         Outcome::OutputSize { source, target } => format!("{source} -> {target}"),
-        Outcome::Estimate { model, scale, passes, tiles, seconds_per_tile, measured, setup_seconds, seconds } => {
+        Outcome::Estimate { model, scale, passes, tiles, seconds_per_tile, measured, setup_seconds, seconds, dust } => {
             let plural = |n: u32, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+            let dust = dust.map(|d| {
+                let time = d.seconds_per_tile.map(|t| format!("; about {} (measured on this computer)", duration(t * d.tiles as f32)));
+                format!("removing dust and scratches: {}{}", plural(d.tiles, "tile"), time.unwrap_or_default())
+            });
+            if let Some(dust) = dust.clone().filter(|_| *tiles == 0) {
+                return dust;
+            }
             let mut line = format!("{}: {} at {scale}x in {}", model.label().to_lowercase(), plural(*tiles, "tile"), plural(*passes, "pass"));
             if let (Some(total), Some(tile)) = (seconds, seconds_per_tile) {
                 let how = match (*measured, cfg!(target_os = "macos")) {
@@ -655,12 +691,13 @@ fn text(outcome: &repixel_engine::Outcome) -> String {
                 }
                 line.push(')');
             }
-            line
+            dust.map_or(line.clone(), |dust| format!("{dust}\n{line}"))
         }
-        Outcome::ModelsStatus { models, faces, denoise, compression } => {
+        Outcome::ModelsStatus { models, faces, denoise, compression, dust } => {
             let mut lines: Vec<String> = models.iter().map(|(model, a)| format!("{}: {}", model.label().to_lowercase(), availability(a))).collect();
             lines.push(format!("faces: {}", availability(faces)));
             lines.push(format!("compression repair: {}", availability(compression)));
+            lines.push(format!("dust and scratches: {}", availability(dust)));
             lines.push(format!("denoise strength: {}", if *denoise { "available" } else { "needs the General model's denoise weights" }));
             lines.join("\n")
         }
@@ -798,7 +835,7 @@ fn describe_needs(needs: &repixel_engine::Needs) -> Vec<String> {
             )];
             match (needs.unread_card, &needs.card) {
                 (Some(UnreadCard::Accepted), Some(name)) => {
-                    lines.push(format!("you accepted running Fine detail on {name} at your own risk, as its memory cannot be read"));
+                    lines.push(format!("you accepted running large models on {name} at your own risk, as its memory cannot be read"));
                 }
                 _ if needs.refusal.is_none() => lines.push("this PC meets these requirements".to_owned()),
                 _ => {}
@@ -823,7 +860,7 @@ fn describe_needs(needs: &repixel_engine::Needs) -> Vec<String> {
     }
     if needs.unread_card == Some(UnreadCard::MayAccept) {
         lines.push(format!(
-            "if the card has at least {} GB of its own memory, install and run it at your own risk with: repixel-cli models download fine-detail --accept-unread-card",
+            "if the card has at least {} GB of its own memory, install and run it at your own risk by adding --accept-unread-card to models download",
             needs.card_memory.unwrap_or_default() >> 30
         ));
     }

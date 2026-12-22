@@ -32,7 +32,7 @@ pub use feature::{
     SOURCE_SHA256, TEXT_FILE, TEXT_LABEL, TEXT_WEIGHTS_FILE, WEB_PHOTO_BYTES, WEB_PHOTO_FILE, WEB_PHOTO_SHA256, WEIGHTS_FILE, WEIGHTS_FOLDER, art_feature,
     face_feature, repair_feature, text_feature, upscale_feature, web_photo_feature,
 };
-pub use feature::{FINE_DETAIL_LABEL, FINE_DETAIL_Q8_BYTES, FINE_DETAIL_REVISION, fine_detail_feature};
+pub use feature::{DUST_LABEL, FINE_DETAIL_LABEL, FINE_DETAIL_Q8_BYTES, FINE_DETAIL_REVISION, dust_feature, fine_detail_feature};
 pub use folder::{InstalledElsewhere, ModelsFolder};
 pub use repixel_core::UpscaleModel;
 pub use room::{FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard};
@@ -44,6 +44,7 @@ use craft_ai_core::{AppId, Binding, CapabilityId, ConsentLedger, InputRole, Payl
 use craft_ai_features::Feature;
 use craft_ai_native::secrets::EnvStore;
 use craft_ai_native::shared::SharedStore;
+use room::Large;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -67,6 +68,8 @@ pub const ART_ROLE: &str = "upscale-art";
 pub const TEXT_ROLE: &str = "upscale-text";
 /// The role id of compression repair.
 pub const REPAIR_ROLE: &str = "repair-compression";
+/// The role id of removing dust and scratches.
+pub const DUST_ROLE: &str = "remove-dust";
 
 /// The role id of face restoration.
 pub const FACE_ROLE: &str = "restore-faces";
@@ -183,6 +186,12 @@ pub fn repair_role() -> Result<Role, InferenceError> {
     upscale_tool_role(REPAIR_ROLE, "Repair compression")
 }
 
+/// The dust role: one tile in, the same tile redrawn without dust and scratches.
+pub fn dust_role() -> Result<Role, InferenceError> {
+    let capability = CapabilityId::parse(repixel_upscale_diffusion::KLEIN_CAPABILITY).map_err(|e| InferenceError::Setup(e.to_string()))?;
+    Ok(Role { capability, ..upscale_tool_role(DUST_ROLE, "Remove dust and scratches")? })
+}
+
 /// The face role: capability `image.restore-face`, one aligned face in.
 pub fn face_role() -> Result<Role, InferenceError> {
     let id = RoleId::new(FACE_ROLE).map_err(|e| InferenceError::Setup(e.to_string()))?;
@@ -217,6 +226,7 @@ pub struct Inference {
     art: Role,
     text: Role,
     repair: Role,
+    dust: Role,
     faces: Role,
     fine_detail: Role,
     /// The shared store file, for installs and the models folder chosen in it.
@@ -246,6 +256,7 @@ impl Inference {
             art: art_role()?,
             text: text_role()?,
             repair: repair_role()?,
+            dust: dust_role()?,
             faces: face_role()?,
             fine_detail: fine_detail_role()?,
             store,
@@ -271,6 +282,7 @@ impl Inference {
             art: art_role()?,
             text: text_role()?,
             repair: repair_role()?,
+            dust: dust_role()?,
             faces: face_role()?,
             fine_detail: fine_detail_role()?,
             store,
@@ -361,6 +373,55 @@ impl Inference {
         Ok(Downloaded { model: REPAIR_LABEL.to_owned(), bound: enabled.bound })
     }
 
+    /// Whether dust and scratches can be removed now, as the shared client resolves the tool; not where this computer
+    /// does not meet its requirements ([`room`]).
+    pub fn dust_status(&self) -> UpscaleStatus {
+        if let Err(reason) = Large::Dust.offered(&room::Computer::this_one(Some(&self.default_models))) {
+            return UpscaleStatus::Unavailable { reason };
+        }
+        match self.client.status(&self.dust) {
+            // The route names the smaller of the model's two files.
+            RoleStatus::Ready(_) if self.running_file(&self.dust).is_some_and(|f| !f.with_file_name(repixel_upscale_diffusion::KLEIN_FILE).is_file()) => {
+                UpscaleStatus::Unavailable { reason: "one of the model's files is gone; download it again".to_owned() }
+            }
+            RoleStatus::Ready(ready) => UpscaleStatus::Ready { connection: model_name(ready.connection_label), model: model_name(ready.model_label) },
+            RoleStatus::Unavailable { reason } => UpscaleStatus::Unavailable { reason },
+        }
+    }
+
+    /// The side, in pixels, of the square tiles the dust model takes: the only size it runs at.
+    pub fn dust_tile(&self) -> u32 {
+        repixel_upscale_diffusion::KLEIN_TILE
+    }
+
+    /// Starts one tile of removing dust and scratches ([`Inference::dust_tile`] square RGB8 in, the same size out,
+    /// redrawn whole) as a job of the shared client.
+    pub fn start_dust_tile(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<TileJob, InferenceError> {
+        if let Err(reason) = Large::Dust.offered(&room::Computer::this_one(Some(&self.default_models))) {
+            return Err(InferenceError::Run(reason));
+        }
+        let png = tile::encode_rgb(rgb, w, h).map_err(InferenceError::Run)?;
+        let payload = Payload::inline("image/png", png).map_err(|e| InferenceError::Run(e.to_string()))?;
+        let request = Request::new(self.dust.capability.clone()).with_input(InputRole::Source, payload);
+        let plan = self.client.plan(&self.dust, request).map_err(|e| InferenceError::Run(e.to_string()))?;
+        let job = self.client.start(&plan, &ConsentLedger::default()).map_err(|e| InferenceError::Run(e.to_string()))?;
+        Ok(TileJob::new(job))
+    }
+
+    /// Installs the dust model from `folder`, where the download left its two files, both checked (as is the room for
+    /// them, before anything is fetched): loads it once on the graphics card and registers it for its own tool.
+    pub(crate) fn install_dust_in(&self, folder: &Path) -> Result<Downloaded, InferenceError> {
+        let install = |e: String| InferenceError::Install(e);
+        if !repixel_upscale_diffusion::graphics_card_answers() {
+            return Err(install("removing dust and scratches needs a graphics card, and none answered".to_owned()));
+        }
+        let weights = std::path::absolute(folder.join(repixel_upscale_diffusion::KLEIN_VAE_FILE)).map_err(|e| install(e.kind().to_string()))?;
+        let runner = repixel_upscale_diffusion::KleinRunner::new().map_err(|e| install(e.to_string()))?;
+        drop(runner.load_taking_turns(&weights, repixel_upscale_diffusion::Turns::for_this_computer()).map_err(|e| install(e.to_string()))?);
+        let enabled = self.register(&self.dust, &dust_feature().map_err(install)?, repixel_upscale_diffusion::ENGINE, &weights).map_err(install)?;
+        Ok(Downloaded { model: DUST_LABEL.to_owned(), bound: enabled.bound })
+    }
+
     /// Whether the fine-detail model can run now: [`Inference::status`] for it.
     pub fn fine_detail_status(&self) -> UpscaleStatus {
         self.status(UpscaleModel::FineDetail)
@@ -386,7 +447,7 @@ impl Inference {
         let q8 = std::path::absolute(folder.join(QUANTIZED_FILE)).map_err(|e| install(e.kind().to_string()))?;
         let converted = download::check(&q8, &feature::fine_detail_q8_file()).is_ok();
         let writes = if converted { 0 } else { FINE_DETAIL_Q8_BYTES };
-        room::fine_detail_fits(&room::Computer::this_one(Some(&self.default_models)), room::free_disk(&folder), writes).map_err(install)?;
+        Large::FineDetail.fits(&room::Computer::this_one(Some(&self.default_models)), room::free_disk(&folder), writes).map_err(install)?;
         if !repixel_upscale_diffusion::graphics_card_answers() {
             let card = if cfg!(target_os = "macos") { "a Mac's graphics card" } else { "a graphics card" };
             return Err(install(format!("Fine detail needs {card}, and none answered")));
@@ -629,6 +690,12 @@ impl Inference {
                 "this is the compression-repair model: download it with Compression repair's Download, or `repixel-cli models download compression`".to_owned(),
             ));
         }
+        if extension.as_deref() == Some("gguf") {
+            return Err(InferenceError::Install(
+                "a .gguf file is not an upscale model. The model that removes dust and scratches installs with its own download in Dust and Scratches, or `repixel-cli models download dust`"
+                    .to_owned(),
+            ));
+        }
         // A file a model's download fetches is that model; any other is told apart by what it holds.
         match download::pinned_upscaler(file) {
             Some(UpscaleModel::WebPhoto) => return self.install_web_photo(file, models),
@@ -867,7 +934,7 @@ impl Inference {
 /// Why `model` cannot run on this computer whatever is installed: Fine detail where this computer does not meet its
 /// requirements ([`room`]), with what was accepted in the models folder `models`.
 fn refused_here(model: UpscaleModel, models: &Path) -> Option<String> {
-    if model == UpscaleModel::FineDetail { room::fine_detail_offered(&room::Computer::this_one(Some(models))).err() } else { None }
+    if model == UpscaleModel::FineDetail { Large::FineDetail.offered(&room::Computer::this_one(Some(models))).err() } else { None }
 }
 
 /// A route's label as people see the model: its name without where it runs (", graphics card", ", processor"),
@@ -916,6 +983,7 @@ mod tests {
             art_feature(),
             text_feature(),
             repair_feature(),
+            dust_feature(),
             fine_detail_feature(),
             face_feature(),
         ];
@@ -928,6 +996,23 @@ mod tests {
                 assert_eq!(*first, tool.id, "{first} and {} would both be logged as {}", tool.id, route.model);
             }
         }
+    }
+
+    /// The shared client takes only some kinds of weight file, so a model whose file it refuses would fail once
+    /// downloaded.
+    #[test]
+    fn the_dust_models_file_can_be_registered_and_a_missing_transformer_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inference = Inference::with_store(dir.path().join("connections.json")).unwrap();
+        let [vae, transformer] = [repixel_upscale_diffusion::KLEIN_VAE_FILE, repixel_upscale_diffusion::KLEIN_FILE].map(|f| dir.path().join(f));
+        std::fs::write(&vae, b"a stand-in").unwrap();
+        std::fs::write(&transformer, b"a stand-in").unwrap();
+        inference.register(&inference.dust, &dust_feature().unwrap(), repixel_upscale_diffusion::ENGINE, &vae).unwrap();
+        assert_eq!(inference.running_file(&inference.dust), Some(vae));
+        let ready = |i: &Inference| matches!(i.dust_status(), UpscaleStatus::Ready { .. });
+        assert_eq!(ready(&inference), Large::Dust.offered(&room::Computer::this_one(None)).is_ok(), "{:?}", inference.dust_status());
+        std::fs::remove_file(&transformer).unwrap();
+        assert!(!ready(&inference), "half a model is not ready");
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub struct Services {
     pub faces: Option<Arc<dyn FaceRestorer>>,
     /// What repairs compression (a 1× model) before enlarging, when that is on.
     pub repair: Option<Arc<dyn TileRunner>>,
+    /// What redraws tiles without dust and scratches, when they are to be removed.
+    pub dust: Option<Arc<dyn TileRunner>>,
 }
 
 impl Services {
@@ -105,6 +107,7 @@ impl Services {
         }
         self.faces = Some(Arc::new(repixel_enhancement::ModelFaces::new(inference.clone())));
         self.repair = Some(Arc::new(repixel_enhancement::RepairTiles::new(inference.clone())));
+        self.dust = Some(Arc::new(repixel_enhancement::DustTiles::new(inference.clone())));
         self.inference = Some(inference);
         self
     }
@@ -117,6 +120,12 @@ impl Services {
     /// With `runner` for `model`.
     pub fn with_upscaler_for(mut self, model: UpscaleModel, runner: Arc<dyn TileRunner>) -> Self {
         self.upscalers.insert(model, runner);
+        self
+    }
+
+    /// With `runner` for removing dust and scratches.
+    pub fn with_dust(mut self, runner: Arc<dyn TileRunner>) -> Self {
+        self.dust = Some(runner);
         self
     }
 

@@ -1,4 +1,6 @@
-//! The VAE: FLUX.1-schnell's AutoencoderKL (Apache-2.0) on Burn, with native Metal shaders on macOS.
+//! The VAE: FLUX.1-schnell's AutoencoderKL (Apache-2.0) on Burn, with native Metal shaders on macOS; FLUX.2's
+//! (Apache-2.0) is the same network with 32 latent channels instead of 16 and a 1×1 convolution on each side of the
+//! latent, read when the file has them.
 //!
 //! Learned from the published architecture (Diffusers' AutoencoderKL, Apache-2.0) and the weight file's names and
 //! shapes, which give every width and how many blocks there are:
@@ -24,7 +26,7 @@
 //! It is a little slower and rounds a little differently; a Mac makes each layer whole ([`Layers::Whole`]).
 
 use crate::Fault;
-use crate::config::{LATENT_CHANNELS, VAE_FACTOR};
+use crate::config::VAE_FACTOR;
 use crate::weights::{Weights, WeightsError};
 use burn::prelude::*;
 use burn::tensor::activation::{silu, softmax};
@@ -313,6 +315,18 @@ impl Builder<'_> {
         Ok((conv, out))
     }
 
+    /// The convolution `prefix` from `channels` to as many, or `None` when the file has none.
+    fn same_width(&mut self, prefix: &str, channels: usize) -> Result<Option<Conv>, WeightsError> {
+        if !self.weights.has(&format!("{prefix}.weight")) {
+            return Ok(None);
+        }
+        let (conv, out) = self.conv(prefix, channels, 1)?;
+        if out != channels {
+            return Err(WeightsError::Config(format!("{prefix} changes the width")));
+        }
+        Ok(Some(conv))
+    }
+
     fn norm(&mut self, prefix: &str, channels: usize) -> Result<Norm, WeightsError> {
         if !channels.is_multiple_of(GROUPS) {
             return Err(WeightsError::Config(format!("{prefix} has {channels} channels, not a multiple of {GROUPS} groups")));
@@ -383,6 +397,8 @@ type Stage = (Vec<Resnet>, Option<Conv>);
 pub(crate) struct Vae {
     device: Device,
     layers: Layers,
+    /// The latent's channels.
+    latent: usize,
     encoder_dtype: FloatDType,
     decoder_dtype: FloatDType,
     encode_in: Conv,
@@ -390,6 +406,9 @@ pub(crate) struct Vae {
     encode_middle: Middle,
     encode_norm: Norm,
     encode_out: Conv,
+    /// The 1×1 convolutions after the encoder and before the decoder, where the file has them.
+    after_encoder: Option<Conv>,
+    before_decoder: Option<Conv>,
     decode_in: Conv,
     decode_middle: Middle,
     up: Vec<Stage>,
@@ -398,8 +417,9 @@ pub(crate) struct Vae {
 }
 
 impl Vae {
-    /// Reads the VAE from `weights`. `half_decoder`: decode in f16. `layers`: how its large layers are made.
-    pub(crate) fn load(weights: &mut Weights, device: &Device, half_decoder: bool, layers: Layers) -> Result<Vae, WeightsError> {
+    /// Reads the VAE, whose latent has `latent` channels, from `weights`. `half_decoder`: decode in f16. `layers`: how
+    /// its large layers are made.
+    pub(crate) fn load(weights: &mut Weights, device: &Device, latent: usize, half_decoder: bool, layers: Layers) -> Result<Vae, WeightsError> {
         let encoder_dtype = FloatDType::F32;
         let decoder_dtype = if half_decoder { FloatDType::F16 } else { FloatDType::F32 };
         let downs = count(weights, "encoder.down_blocks", "resnets.0.conv1.weight");
@@ -432,12 +452,14 @@ impl Vae {
         let encode_middle = b.middle("encoder.mid_block", c)?;
         let encode_norm = b.norm("encoder.conv_norm_out", c)?;
         let (encode_out, moments) = b.conv("encoder.conv_out", c, 1)?;
-        if moments != 2 * LATENT_CHANNELS {
-            return Err(WeightsError::Config(format!("the VAE's latent does not have {LATENT_CHANNELS} channels")));
+        if moments != 2 * latent {
+            return Err(WeightsError::Config(format!("the VAE's latent does not have {latent} channels")));
         }
+        let after_encoder = b.same_width("quant_conv", moments)?;
 
         b.dtype = decoder_dtype;
-        let (decode_in, mut c) = b.conv("decoder.conv_in", LATENT_CHANNELS, 1)?;
+        let before_decoder = b.same_width("post_quant_conv", latent)?;
+        let (decode_in, mut c) = b.conv("decoder.conv_in", latent, 1)?;
         let decode_middle = b.middle("decoder.mid_block", c)?;
         let mut up = Vec::with_capacity(ups);
         for i in 0..ups {
@@ -467,6 +489,7 @@ impl Vae {
         Ok(Vae {
             device: device.clone(),
             layers,
+            latent,
             encoder_dtype,
             decoder_dtype,
             encode_in,
@@ -474,6 +497,8 @@ impl Vae {
             encode_middle,
             encode_norm,
             encode_out,
+            after_encoder,
+            before_decoder,
             decode_in,
             decode_middle,
             up,
@@ -486,7 +511,7 @@ impl Vae {
         let _ = self.device.sync();
     }
 
-    /// `tile`: `[3, S, S]` in 0..1. Returns the latent's mean, `[16, S/8, S/8]`, not scaled.
+    /// `tile`: `[3, S, S]` in 0..1. Returns the latent's mean, `[C, S/8, S/8]`, not scaled.
     pub(crate) fn encode(&self, tile: Vec<f32>, side: usize, stop: &dyn Fn() -> bool) -> Result<Vec<f32>, Fault> {
         let x = Tensor::<4>::from_data(TensorData::new(tile, [1, 3, side, side]), &self.device).mul_scalar(2.0).sub_scalar(1.0).cast(self.encoder_dtype);
         let mut x = self.encode_in.forward(x);
@@ -506,16 +531,18 @@ impl Vae {
         let m = &self.encode_middle;
         let x = m.second.forward(m.attention.forward(m.first.forward(x, self.layers), &self.device), self.layers);
         let moments = self.encode_out.after_norm(&self.encode_norm, &x, self.layers);
+        let moments = self.after_encoder.iter().fold(moments, |x, c| c.forward(x));
         let l = side / VAE_FACTOR;
-        let mean = moments.slice([0..1, 0..LATENT_CHANNELS, 0..l, 0..l]).cast(FloatDType::F32);
+        let mean = moments.slice([0..1, 0..self.latent, 0..l, 0..l]).cast(FloatDType::F32);
         let v = mean.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the latent back: {e:?}")));
         self.device.memory_cleanup();
         v
     }
 
-    /// `latent`: `[16, L, L]`, not scaled. Returns `[3, 8L, 8L]` in 0..1.
+    /// `latent`: `[C, L, L]`, not scaled. Returns `[3, 8L, 8L]` in 0..1.
     pub(crate) fn decode(&self, latent: Vec<f32>, l: usize, stop: &dyn Fn() -> bool) -> Result<Vec<f32>, Fault> {
-        let z = Tensor::<4>::from_data(TensorData::new(latent, [1, LATENT_CHANNELS, l, l]), &self.device).cast(self.decoder_dtype);
+        let z = Tensor::<4>::from_data(TensorData::new(latent, [1, self.latent, l, l]), &self.device).cast(self.decoder_dtype);
+        let z = self.before_decoder.iter().fold(z, |x, c| c.forward(x));
         let m = &self.decode_middle;
         let first = m.first.forward(self.decode_in.forward(z), self.layers);
         let mut x = m.second.forward(m.attention.forward(first, &self.device), self.layers);

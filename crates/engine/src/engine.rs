@@ -1,13 +1,16 @@
 //! The engine: state, services, the command dispatcher and the event queue.
 
-use crate::commands::{Availability, Command, DownloadModel, FileTerms, ModelElsewhere, ModelFacts, ModelPart, Needs, Outcome, SaveTo, Skipped, UnreadCard};
+use crate::commands::{
+    Availability, Command, DownloadModel, DustEstimate, FileTerms, ModelElsewhere, ModelFacts, ModelPart, Needs, Outcome, SaveTo, Skipped, UnreadCard,
+};
 use crate::error::EngineError;
 use crate::events::Event;
 use crate::jobs::{EnhanceTask, Runners, Task, Timing, Update, Work, Worker};
 use crate::services::{ProbedImage, Services};
 use crate::state::{ImageEntry, JobEntry, JobKind, ResultInfo, State};
 use repixel_core::{
-    ComparisonMode, EnhanceSettings, ExportSpec, FaceRestore, ImageId, JobId, JobState, Orientation, Region, ScaleRequest, Straighten, UpscaleModel,
+    ComparisonMode, Dimensions, DustRemoval, EnhanceSettings, ExportSpec, FaceRestore, ImageId, JobId, JobState, Orientation, Region, ScaleRequest,
+    SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_image_io::DisplayImage;
 use std::collections::HashMap;
@@ -49,6 +52,8 @@ pub struct Engine {
     exported_from: HashMap<JobId, JobId>,
     /// Each model's tile times measured in this session, for estimates.
     timings: HashMap<UpscaleModel, Timing>,
+    /// What a tile of removing dust and scratches took, once measured in this session.
+    dust_timing: Option<Timing>,
 }
 
 /// What the fine-detail model takes before anything is measured here, in seconds: a tile, sustained, and what the first
@@ -61,7 +66,12 @@ const FINE_DETAIL_SETUP_SECONDS: f32 = if cfg!(target_os = "macos") { 60.0 } els
 impl Engine {
     /// An engine with an empty queue and default settings.
     pub fn new(services: Services) -> Self {
-        let worker = Worker::new(Runners { upscalers: services.upscalers.clone(), faces: services.faces.clone(), repair: services.repair.clone() });
+        let worker = Worker::new(Runners {
+            upscalers: services.upscalers.clone(),
+            faces: services.faces.clone(),
+            repair: services.repair.clone(),
+            dust: services.dust.clone(),
+        });
         Engine {
             state: State::default(),
             services,
@@ -76,6 +86,7 @@ impl Engine {
             saves: HashMap::new(),
             exported_from: HashMap::new(),
             timings: HashMap::new(),
+            dust_timing: None,
         }
     }
 
@@ -135,14 +146,14 @@ impl Engine {
         match command {
             Command::EnhanceRun { id, .. } => {
                 let image = self.target_image(*id)?;
-                if self.runner(image.settings.model).is_none() {
+                if image.settings.dust != DustRemoval::Only && self.runner(image.settings.model).is_none() {
                     return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
                 }
                 if self.state.active_job(image.id, JobKind::Enhance).is_some() {
                     return Err(EngineError::Busy(image.id));
                 }
             }
-            Command::EnhanceRunSelection { .. } if self.services.upscalers.is_empty() => {
+            Command::EnhanceRunSelection { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
             }
             Command::EnhanceRunSelection { .. } if self.state.selection.iter().all(|id| self.state.active_job(*id, JobKind::Enhance).is_some()) => {
@@ -153,7 +164,7 @@ impl Engine {
                 let image = self.state.image(first).ok_or(EngineError::UnknownImage(first))?;
                 return Err(if image.result.is_some() { EngineError::Released(first) } else { EngineError::NoResult(first) });
             }
-            Command::EnhanceRunAll { .. } if self.services.upscalers.is_empty() => {
+            Command::EnhanceRunAll { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
             }
             Command::ModelsDownload { .. } if self.services.inference.is_none() => {
@@ -234,6 +245,7 @@ impl Engine {
                 }
                 Ok(self.change(|s| s.compression = amount))
             }
+            Command::EnhanceSetDust { dust } => Ok(self.change(|s| s.dust = dust)),
             Command::EnhanceSetCreativity { level } => {
                 if level > repixel_core::MAX_CREATIVITY {
                     return Err(repixel_core::CoreError::InvalidCreativity(level).into());
@@ -516,7 +528,7 @@ impl Engine {
 
     fn output_size(&self) -> Result<Outcome, EngineError> {
         let image = self.state.selected_image().ok_or(EngineError::NoSelection)?;
-        let target = image.settings.scale.target_for(image.input())?;
+        let target = image.settings.target_for(image.input())?;
         Ok(Outcome::OutputSize { source: image.input(), target })
     }
 
@@ -526,6 +538,13 @@ impl Engine {
         let image = self.state.selected_image().ok_or(EngineError::NoSelection)?;
         let settings = image.settings;
         let model = settings.model.resolve(self.state.photo_version);
+        let dust = self.dust_estimate(&settings, image.input())?;
+        if settings.dust == DustRemoval::Only {
+            // The enlarging model does not run.
+            let none =
+                Outcome::Estimate { model, scale: 1, passes: 0, tiles: 0, seconds_per_tile: None, measured: false, setup_seconds: 0.0, seconds: None, dust };
+            return Ok(none);
+        }
         let runner = self.runner(settings.model).ok_or(EngineError::Unavailable { command: "enhance.estimate", reason: NO_AI })?;
         // A request the picture cannot take is refused as `enhance.run` refuses it; anything else is the model's. A
         // measured real detail is counted at its most work: the pixels are not read here.
@@ -543,7 +562,19 @@ impl Engine {
             measured: self.timings.contains_key(&model),
             setup_seconds,
             seconds: expected.map(|t| t.tile * work.tiles as f32 + setup_seconds),
+            dust,
         })
+    }
+
+    /// What removing dust and scratches from a picture of `source`'s size would take, when `settings` ask for it.
+    fn dust_estimate(&self, settings: &EnhanceSettings, source: Dimensions) -> Result<Option<DustEstimate>, EngineError> {
+        if settings.dust == DustRemoval::Off {
+            return Ok(None);
+        }
+        let runner = self.services.dust.as_ref().ok_or(EngineError::Unavailable { command: "enhance.estimate", reason: NO_AI })?;
+        let same_size = ScaleRequest::Factor { factor: 1.0 };
+        let work = repixel_enhancement::workload(runner.as_ref(), source, same_size, SourceDetail::Full).map_err(|e| EngineError::NotReady(e.to_string()))?;
+        Ok(Some(DustEstimate { tiles: work.tiles, seconds_per_tile: self.dust_timing.map(|t| t.tile) }))
     }
 
     /// What a tile of `model` is expected to take: as measured in this session, where it is loaded already and so
@@ -641,7 +672,33 @@ impl Engine {
             faces: self.face_availability(),
             denoise: self.services.inference.as_ref().is_some_and(|i| i.denoise_available()),
             compression: self.repair_availability(),
+            dust: self.dust_availability(),
         }
+    }
+
+    /// Whether dust and scratches can be removed now.
+    fn dust_availability(&self) -> Availability {
+        use repixel_inference::UpscaleStatus;
+        match (self.services.inference.as_ref(), self.services.dust.as_ref()) {
+            (Some(inference), _) => match inference.dust_status() {
+                UpscaleStatus::Ready { connection, model } => Availability::Ready { connection, model, devices: None },
+                UpscaleStatus::Unavailable { reason } => Availability::Unavailable { reason },
+            },
+            (None, Some(dust)) => match dust.ready() {
+                Ok(model) => Availability::Ready { connection: "this session".to_owned(), model, devices: None },
+                Err(reason) => Availability::Unavailable { reason },
+            },
+            (None, None) => Availability::Unavailable { reason: NO_AI.to_owned() },
+        }
+    }
+
+    /// Refuses `settings` that ask for dust and scratches to be removed when they cannot be.
+    fn dust_for_run(&self, settings: &EnhanceSettings) -> Result<(), EngineError> {
+        if settings.dust == DustRemoval::Off {
+            return Ok(());
+        }
+        let dust = self.services.dust.as_ref().ok_or(EngineError::Unavailable { command: "enhance.run", reason: NO_AI })?;
+        dust.ready().map(drop).map_err(|reason| EngineError::NotReady(format!("Remove dust and scratches is on, but its model cannot run: {reason}")))
     }
 
     /// Whether compression can be repaired now.
@@ -688,11 +745,11 @@ impl Engine {
     /// download of the same model already waiting or running is returned instead of a second one.
     fn download(&mut self, model: DownloadModel, accepted: bool, unread_card: bool) -> Result<Outcome, EngineError> {
         let inference = self.services.inference.clone().ok_or(EngineError::Unavailable { command: "models.download", reason: NO_AI })?;
-        // The risk of an unread graphics card is the fine-detail model's alone, and is accepted (and remembered for
-        // this card) before anything downloads; where there is nothing to accept it says why and nothing starts.
+        // The risk of an unread graphics card is the two large models', and is accepted (and remembered for this card)
+        // before anything downloads; where there is nothing to accept it says why and nothing starts.
         if unread_card {
-            if model != DownloadModel::FineDetail {
-                return Err(EngineError::NotReady("accept_unread_card applies only to the fine-detail model.".to_owned()));
+            if !matches!(model, DownloadModel::FineDetail | DownloadModel::Dust) {
+                return Err(EngineError::NotReady("accept_unread_card applies only to the fine-detail and dust models.".to_owned()));
             }
             inference.accept_unread_card().map_err(|e| EngineError::NotReady(e.to_string()))?;
             self.events.push(Event::ModelsChanged);
@@ -771,7 +828,11 @@ impl Engine {
     fn enhance(&mut self, id: Option<ImageId>, save: Option<SaveTo>) -> Result<Outcome, EngineError> {
         let image = self.target_image(id)?.clone();
         // Refused now, not after a decode: a malformed request or a model that cannot run.
-        let _ = image.settings.scale.target_for(image.input())?;
+        let _ = image.settings.target_for(image.input())?;
+        self.dust_for_run(&image.settings)?;
+        if image.settings.dust == DustRemoval::Only {
+            return self.queue_enhance(&image, save, None);
+        }
         if let Some(Err(reason)) = self.runner(image.settings.model).map(|u| u.ready()) {
             return Err(EngineError::NotReady(reason));
         }
@@ -801,6 +862,8 @@ impl Engine {
             creativity,
             expected: self.expected(model),
             repair,
+            dust: settings.dust,
+            dust_expected: self.dust_timing.map(|t| Timing { setup: 0.0, tile: t.tile }),
             crop: image.crop,
             orientation: image.orientation,
             straighten: image.straighten,
@@ -830,7 +893,7 @@ impl Engine {
             .images
             .iter()
             .filter(|i| (again || i.result.is_none()) && self.state.active_job(i.id, JobKind::Enhance).is_none())
-            .filter(|i| i.settings.scale.target_for(i.input()).is_ok())
+            .filter(|i| i.settings.target_for(i.input()).is_ok())
             .cloned()
             .collect();
         self.enhance_these(todo, save)
@@ -839,10 +902,15 @@ impl Engine {
     /// Queues `todo`, each with its own settings; refused, with nothing started, when one of them cannot run.
     fn enhance_these(&mut self, todo: Vec<ImageEntry>, save: Option<SaveTo>) -> Result<Outcome, EngineError> {
         for image in &todo {
-            image.settings.scale.target_for(image.input()).map_err(|e| EngineError::NotReady(format!("{}: {e}", image.file_name())))?;
+            image.settings.target_for(image.input()).map_err(|e| EngineError::NotReady(format!("{}: {e}", image.file_name())))?;
         }
         let mut planned = Vec::with_capacity(todo.len());
         for image in todo {
+            self.dust_for_run(&image.settings)?;
+            if image.settings.dust == DustRemoval::Only {
+                planned.push((image, None));
+                continue;
+            }
             match self.runner(image.settings.model).map(|u| u.ready()) {
                 Some(Err(reason)) => return Err(EngineError::NotReady(format!("{}: {reason}", image.file_name()))),
                 None => return Err(EngineError::Unavailable { command: "enhance.run_all", reason: NO_UPSCALER }),
@@ -976,11 +1044,15 @@ impl Engine {
                 detail,
                 passes,
                 faces,
+                dust,
                 crop,
                 orientation,
                 straighten,
                 ..
             } => {
+                if let Some(tile) = dust.and_then(|d| d.tile_seconds.or(d.first_tile_seconds)) {
+                    self.dust_timing = Some(Timing { setup: 0.0, tile });
+                }
                 // The first run's first tile carries the preparing; later runs keep that and refresh the tile time.
                 if let Some(tile) = tile_seconds {
                     let setup = self.timings.get(&which).map_or_else(|| first_tile_seconds.map_or(0.0, |f| (f - tile).max(0.0)), |t| t.setup);
@@ -1000,6 +1072,7 @@ impl Engine {
                         detail,
                         passes,
                         faces,
+                        dust_pixels: dust.map(|d| d.pixels),
                         crop,
                         orientation,
                         straighten,
@@ -1084,6 +1157,7 @@ fn model_label(what: repixel_inference::Downloadable) -> &'static str {
         repixel_inference::Downloadable::Upscaler(model) => model.label(),
         repixel_inference::Downloadable::Faces => "Faces",
         repixel_inference::Downloadable::Repair => "Compression repair",
+        repixel_inference::Downloadable::Dust => "Remove dust and scratches",
     }
 }
 
@@ -1403,6 +1477,92 @@ mod tests {
         assert_eq!((info.scale, info.creativity), (2, Some(6)), "the result says how it was made");
         let Outcome::Estimate { measured, setup_seconds, .. } = e.execute(Command::EnhanceEstimate).unwrap() else { panic!("an estimate") };
         assert!(measured && setup_seconds == 0.0, "after a run: measured here, and the model is ready");
+    }
+
+    /// A stand-in for the dust model: it draws every tile as the plain grey under the dust, or cannot run.
+    struct Grey(Result<String, String>);
+
+    impl repixel_enhancement::TileRunner for Grey {
+        fn ready(&self) -> Result<String, String> {
+            self.0.clone()
+        }
+
+        fn context(&self) -> u32 {
+            0
+        }
+
+        fn max_tile_pixels(&self) -> u64 {
+            64 * 64
+        }
+
+        fn scale(&self) -> u32 {
+            1
+        }
+
+        fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn repixel_enhancement::RunningTile>, String> {
+            Ok(Box::new(Tile { out: Some((vec![90; rgb.len()], w, h)), hold: false, cancelled: Arc::new(AtomicBool::new(false)) }))
+        }
+    }
+
+    /// Writes a plain grey `40 × 30` PNG with a white speck in its middle.
+    fn dusty_png(dir: &Path) -> PathBuf {
+        let mut rgba = [90, 90, 90, 255].repeat(40 * 30);
+        for (x, y) in (12..17).flat_map(|y| (18..23).map(move |x| (x, y))) {
+            rgba[(y * 40 + x) * 4..][..3].fill(255);
+        }
+        let pixels = repixel_image_io::DisplayImage::from_rgba(Dimensions::new(40, 30).unwrap(), rgba).unwrap();
+        let spec = repixel_core::ExportSpec { format: repixel_core::ExportFormat::Png, suffix: "-dusty".into() };
+        repixel_image_io::write_export(&pixels, &spec, &dir.join("a.png"), dir).unwrap().path
+    }
+
+    #[test]
+    fn changing_nothing_but_dust_keeps_the_size_and_needs_no_upscaler() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new(Services::standard(None).with_dust(Arc::new(Grey(Ok("Stand-in".into())))));
+        e.execute(Command::FileOpen { paths: vec![dusty_png(dir.path())] }).unwrap();
+        e.execute(Command::EnhanceSetScale { request: ScaleRequest::Factor { factor: 4.0 } }).unwrap();
+        assert!(e.check(&Command::EnhanceRun { id: None, save: None }).is_err(), "enlarging needs an upscaler");
+        e.execute(Command::EnhanceSetDust { dust: DustRemoval::Only }).unwrap();
+        let Outcome::OutputSize { source, target } = e.execute(Command::EnhanceOutputSize).unwrap() else { panic!("a size") };
+        assert_eq!(target, source, "the size asked for is not used");
+        assert!(e.check(&Command::EnhanceRun { id: None, save: None }).is_ok());
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
+        let image = e.state().selected.unwrap();
+        let result = e.result(image).unwrap();
+        assert_eq!(result.dimensions, source);
+        assert!(result.rgba.as_chunks::<4>().0.iter().all(|p| *p == [90, 90, 90, 255]), "the speck is gone");
+        let info = e.state().selected_image().and_then(|i| i.result.clone()).unwrap();
+        assert!(info.dust_pixels.is_some_and(|n| n >= 25), "the result says how much was cleaned: {:?}", info.dust_pixels);
+    }
+
+    #[test]
+    fn dust_is_removed_before_the_picture_is_enlarged() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = Services::standard(None).with_upscaler(Nearest::new(2)).with_dust(Arc::new(Grey(Ok("Stand-in".into()))));
+        let mut e = Engine::new(services);
+        e.execute(Command::FileOpen { paths: vec![dusty_png(dir.path())] }).unwrap();
+        e.execute(Command::EnhanceSetScale { request: ScaleRequest::Factor { factor: 2.0 } }).unwrap();
+        e.execute(Command::EnhanceSetDust { dust: DustRemoval::First }).unwrap();
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
+        let result = e.result(e.state().selected.unwrap()).unwrap();
+        assert_eq!(result.dimensions, Dimensions::new(80, 60).unwrap());
+        assert!(result.rgba.as_chunks::<4>().0.iter().all(|p| p[0].abs_diff(90) <= 1), "no trace of the speck was enlarged");
+    }
+
+    #[test]
+    fn a_dust_model_that_cannot_run_refuses_the_run_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = Services::standard(None).with_upscaler(Nearest::new(2)).with_dust(Arc::new(Grey(Err("not installed".into()))));
+        let mut e = Engine::new(services);
+        e.execute(Command::FileOpen { paths: vec![dusty_png(dir.path())] }).unwrap();
+        for dust in [DustRemoval::First, DustRemoval::Only] {
+            e.execute(Command::EnhanceSetDust { dust }).unwrap();
+            let refused = e.execute(Command::EnhanceRun { id: None, save: None });
+            assert!(matches!(&refused, Err(EngineError::NotReady(why)) if why.contains("not installed")), "{dust:?}: {refused:?}");
+        }
+        assert!(e.state().jobs.is_empty(), "nothing was started");
     }
 
     fn started(outcome: Result<Outcome, EngineError>) -> JobId {

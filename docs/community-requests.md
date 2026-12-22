@@ -17,7 +17,7 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
 | [3](#3-a-background-mode-that-leaves-room-for-other-programs) | A background mode that leaves room for other programs | Graphics cards | 2026-12-11, Reddit | New |
 | [4](#4-a-flatpak-for-linux) | A Flatpak for Linux | Linux | 2026-12-11 | Planned |
 | [5](#5-choose-where-models-are-installed) | Choose where models are installed | Models | by many people | Shipped in 0.4.0 |
-| [6](#6-remove-dust-and-scratches-from-film-scans) | Remove dust and scratches from film scans | Restoration | 2026-12-12, [GitHub #13](https://github.com/juansebsol/re-pixel/issues/13) | New |
+| [6](#6-remove-dust-and-scratches-from-film-scans) | Remove dust and scratches from film scans | Restoration | 2026-12-12, [GitHub #13](https://github.com/juansebsol/re-pixel/issues/13) | Built |
 | [7](#7-keep-the-original-files-date) | Keep the original file's date | Export | 2026-12-14, [GitHub #19](https://github.com/juansebsol/re-pixel/issues/19) | New |
 | [8](#8-cuda-on-nvidia-graphics-cards) | CUDA on NVIDIA graphics cards | Graphics cards | 2026-12-13, [GitHub #16](https://github.com/juansebsol/re-pixel/issues/16) | New |
 | [9](#9-save-settings-as-named-presets) | Save settings as named presets | Settings | 2026-12-20 | New |
@@ -107,18 +107,11 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
   scans film. The tool they use now removes dust well but softens the rest of the picture.
 - **What they want:** dust spots and scratches removed, especially from film scans, without losing detail anywhere
   else.
-- **Today:** RePixel has nothing for dust or scratches. Compression repair and denoise are made for JPEG artefacts
-  and grain, so they leave dust spots in place.
-- **What it would take:**
-  - finding the dust and scratches and marking them, so that only those pixels change and the rest of the picture
-    stays exactly as it was;
-  - filling the marked spots from the picture around them, at full resolution;
-  - a model for each step, if one is used, checked as [model support](model-support.md) asks: licence, comparison
-    with its reference, measured speed. None has been chosen yet;
-  - testing on real film scans that their owners are free to share.
-- **Code:** a new step before enlarging, like compression repair (`RepairTiles` in `crates/enhancement/src/lib.rs`,
-  `repair_feature` in `crates/inference/src/feature.rs`).
-- **Status:** New.
+- **Built:** a generative model draws the picture without the damage, and only the damaged places are taken from it
+  ([design](design/dust-and-scratches.md)). It runs before enlarging, or alone, when the picture keeps its size and every
+  other pixel.
+- **Code:** `crates/enhancement/src/dust.rs`, `crates/upscale-diffusion/src/klein/` and the `enhance.set_dust` command.
+- **Status:** Built on 2026-12-21, not yet in a release.
 
 ## 7. Keep the original file's date
 

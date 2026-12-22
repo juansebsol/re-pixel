@@ -39,8 +39,8 @@ pub struct ModelFacts {
     pub training: Option<String>,
 }
 
-/// The facts of `what`, for the models whose download window shows them first: the fine-detail model and the face
-/// model. The others download in one click and have none.
+/// The facts of `what`, for the models whose download window shows them first: the fine-detail model, the dust
+/// model and the face model. The others download in one click and have none.
 pub fn model_facts(what: Downloadable) -> Option<ModelFacts> {
     match what {
         Downloadable::Upscaler(UpscaleModel::FineDetail) => Some(ModelFacts {
@@ -64,6 +64,19 @@ pub fn model_facts(what: Downloadable) -> Option<ModelFacts> {
             method: Some("Rebuilds each face from what it learned of faces (a StyleGAN2 prior); features can change a little.".to_owned()),
             scales: Vec::new(),
             training: None,
+        }),
+        Downloadable::Dust => Some(ModelFacts {
+            name: "FLUX.2 [klein] 4B".to_owned(),
+            maker: "Black Forest Labs".to_owned(),
+            parameters: Some(3_880_000_000),
+            decoder: Some(ModelPart { name: "FLUX.2 VAE".to_owned(), maker: "Black Forest Labs".to_owned(), parameters: 84_000_000 }),
+            published_precision: None,
+            precision: Some("4-bit".to_owned()),
+            method: Some(
+                "Diffusion in two steps, told to remove dust and scratches. Only the places it cleaned are kept; every other pixel stays as it was.".to_owned(),
+            ),
+            scales: Vec::new(),
+            training: Some("Not described by the publisher.".to_owned()),
         }),
         Downloadable::Upscaler(_) | Downloadable::Repair => None,
     }

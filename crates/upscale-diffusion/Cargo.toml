@@ -1,6 +1,6 @@
 [package]
 name = "repixel-upscale-diffusion"
-description = "RePixel L1: Kandinsky ImageSR 2.0, a one-step diffusion upscaler, as a Craft AI engine runner: the transformer on Candle (Metal, 8-bit weights), the VAE on Burn (native Metal shaders). One 1024-pixel tile per request at 1x, 2x or 4x. Written from the published architecture to the craft-ai-engine runner contract for upstream contribution."
+description = "RePixel L1: Kandinsky ImageSR 2.0, a one-step diffusion upscaler, as a Craft AI engine runner: the transformer on Candle (Metal, 8-bit weights), the VAE on Burn (native Metal shaders). One 1024-pixel tile per request at 1x, 2x or 4x. Also FLUX.2 [klein] 4B, which removes dust and scratches, on Burn from its published 4-bit file. Written from the published architectures to the craft-ai-engine runner contract for upstream contribution."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

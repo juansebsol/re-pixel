@@ -2,7 +2,7 @@
 //! failures and an unready model are reported, never papered over.
 
 use repixel_core::{Dimensions, ScaleRequest, SourceDetail};
-use repixel_enhancement::{EnhanceError, Picture, RunningTile, TilePoll, TileRunner, Windows, detail_scale, upscale, workload};
+use repixel_enhancement::{Cleaned, EnhanceError, Picture, RunningTile, TilePoll, TileRunner, Windows, detail_scale, remove_dust, upscale, workload};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -399,4 +399,133 @@ fn a_model_that_draws_its_own_detail_takes_a_measured_picture_as_it_is() {
     let fake = Fake { several: Some(96), generative: true, ..Fake::new(0, 4, 96) };
     let (_, out) = plan_and_run(&fake, SourceDetail::Shrink { factor: 2 });
     assert_eq!(out.detail, 2, "a shrink asked for still applies");
+}
+
+// ------------------------------------------------------------------------------------------------ dust and scratches
+
+/// A stand-in for the dust model that gives a drawing made beforehand, for a picture of one tile.
+struct Drawing(Vec<u8>);
+
+impl TileRunner for Drawing {
+    fn ready(&self) -> Result<String, String> {
+        Ok("Stand-in".into())
+    }
+
+    fn context(&self) -> u32 {
+        0
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        256 * 256
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn start(&self, _rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        Ok(Box::new(FakeTile { out: Some((self.0.clone(), w, h)), polls: 0, failed: false }))
+    }
+}
+
+const SCAN: (u32, u32) = (120, 90);
+
+/// A scan without damage, RGBA: soft shading with a dark band across it, a little grain, and an alpha of its own.
+fn clean_scan() -> Vec<u8> {
+    let mut px = Vec::new();
+    for y in 0..SCAN.1 {
+        for x in 0..SCAN.0 {
+            let grain = (y * SCAN.0 + x).wrapping_mul(2_654_435_761) >> 30;
+            let shade = if (40..60).contains(&y) { 50 } else { 90 + x / 2 };
+            px.extend([shade + grain, shade + 10 + grain, shade + 20 + grain, 200 + x % 50].map(|v| v as u8));
+        }
+    }
+    px
+}
+
+/// Paints the square of `side` at (`left`, `top`) in a picture of `N`-byte pixels.
+fn mark<const N: usize>(px: &mut [u8], (left, top): (u32, u32), side: u32, value: u8) {
+    for (x, y) in (top..top + side).flat_map(|y| (left..left + side).map(move |x| (x, y))) {
+        px[(y * SCAN.0 + x) as usize * N..][..3].fill(value);
+    }
+}
+
+/// What the model gives for a scan whose undamaged picture is `clean`: every pixel redrawn a little differently, and
+/// the whole picture somewhat lighter.
+fn redrawn(clean: &[u8]) -> Vec<u8> {
+    rgb_of(clean).iter().enumerate().map(|(i, v)| v + 9 + (i % 4) as u8).collect()
+}
+
+fn cleaned(source: &[u8], drawing: Vec<u8>) -> Cleaned {
+    let picture = Picture { dimensions: Dimensions::new(SCAN.0, SCAN.1).unwrap(), rgba: source };
+    remove_dust(&Drawing(drawing), picture, &AtomicBool::new(false), &mut |_, _| {}).unwrap()
+}
+
+#[test]
+fn only_the_dust_changes_and_every_other_pixel_stays_as_it_was() {
+    let clean = clean_scan();
+    let mut dusty = clean.clone();
+    let specks = [(20, 15), (90, 48), (0, 84)];
+    specks.iter().for_each(|at| mark::<4>(&mut dusty, *at, 5, 250));
+    let out = cleaned(&dusty, redrawn(&clean));
+    let near = |x: u32, y: u32| specks.iter().any(|(l, t)| (l.saturating_sub(4)..l + 9).contains(&x) && (t.saturating_sub(4)..t + 9).contains(&y));
+    let mut changed = 0;
+    for (i, (now, was)) in out.rgba.as_chunks::<4>().0.iter().zip(dusty.as_chunks::<4>().0).enumerate() {
+        let (x, y) = (i as u32 % SCAN.0, i as u32 / SCAN.0);
+        assert!(near(x, y) || now == was, "({x}, {y}) is not damaged and changed");
+        assert_eq!(now[3], was[3], "alpha is kept");
+        changed += u64::from(now != was);
+    }
+    assert_eq!(out.changed, changed, "it says how many pixels changed");
+    for (l, t) in specks {
+        let middle = ((t + 2) * SCAN.0 + l + 2) as usize * 4;
+        let off = out.rgba[middle..middle + 3].iter().zip(&clean[middle..middle + 3]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off < 12, "the speck at ({l}, {t}) takes the tones around it, not the model's lighter ones: {off} levels off");
+    }
+}
+
+#[test]
+fn a_cleaned_place_meets_the_picture_around_it_without_an_edge() {
+    // The drawing is lighter just around the speck, by too little to be damage: more than the whole picture's tones say.
+    let clean = clean_scan();
+    let mut dusty = clean.clone();
+    mark::<4>(&mut dusty, (60, 14), 6, 250);
+    let mut drawing = redrawn(&clean);
+    for (x, y) in (4..28).flat_map(|y| (50..76).map(move |x| (x, y))) {
+        drawing[((y * SCAN.0 + x) * 3) as usize..][..3].iter_mut().for_each(|v| *v += 12);
+    }
+    let out = cleaned(&dusty, drawing);
+    assert!(out.changed >= 36, "the speck is removed");
+    let off = |(now, was): (&u8, &u8)| now.abs_diff(*was);
+    let worst = out.rgba.iter().zip(&clean).map(off).max().unwrap();
+    assert!(worst < 9, "the cleaned place stands out by {worst} levels");
+}
+
+#[test]
+fn a_picture_without_dust_comes_back_as_it_was() {
+    let clean = clean_scan();
+    let out = cleaned(&clean, redrawn(&clean));
+    assert_eq!((out.changed, out.rgba == clean), (0, true));
+}
+
+#[test]
+fn a_mark_the_model_made_up_is_not_put_into_the_picture() {
+    let clean = clean_scan();
+    let mut dusty = clean.clone();
+    mark::<4>(&mut dusty, (20, 15), 5, 250);
+    let mut drawing = redrawn(&clean);
+    mark::<3>(&mut drawing, (80, 70), 6, 10);
+    let out = cleaned(&dusty, drawing);
+    assert!(out.changed > 0, "the real speck is removed");
+    let made_up = (73 * SCAN.0 + 83) as usize * 4;
+    assert_eq!(out.rgba[made_up..made_up + 4], dusty[made_up..made_up + 4], "nothing was wrong with the picture there");
+}
+
+#[test]
+fn a_dust_model_that_scales_and_a_cancelled_run_are_errors() {
+    let px = rgba(40, 30, |_, _| 255);
+    let picture = Picture { dimensions: Dimensions::new(40, 30).unwrap(), rgba: &px };
+    let run = |fake: &Fake, cancel: bool| remove_dust(fake, picture, &AtomicBool::new(cancel), &mut |_, _| {});
+    assert!(matches!(run(&Fake::new(0, 2, 64), false), Err(EnhanceError::Model(_))));
+    assert!(matches!(run(&Fake::new(0, 1, 64), true), Err(EnhanceError::Cancelled)));
 }

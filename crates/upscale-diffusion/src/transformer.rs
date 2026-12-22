@@ -92,6 +92,7 @@ fn host(dtype: Dtype, bytes: &[u8], shape: &[usize]) -> candle_core::Result<Tens
         Dtype::Bf16 => DType::BF16,
         Dtype::F32 => DType::F32,
         Dtype::U8 => DType::U8,
+        Dtype::I64 => DType::I64,
     };
     Tensor::from_raw_buffer(bytes, dtype, shape, &Device::Cpu)
 }

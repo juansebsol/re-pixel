@@ -26,9 +26,11 @@
 // No panic path in production code: malformed input reports an error (Craft house rules).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod dust;
 mod faces;
 mod sharpen;
 
+pub use dust::{Cleaned, remove_dust};
 pub use faces::{FaceRestorer, ModelFaces, restore_faces};
 pub use sharpen::sharpen;
 
@@ -232,6 +234,52 @@ impl TileRunner for RepairTiles {
 
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
         self.inference.start_repair_tile(rgb, w, h).map(|job| Box::new(job) as Box<dyn RunningTile>).map_err(|e| e.to_string())
+    }
+}
+
+/// The dust model through the shared AI client, as the [`TileRunner`] [`remove_dust`] takes.
+pub struct DustTiles {
+    inference: std::sync::Arc<Inference>,
+}
+
+impl DustTiles {
+    /// The dust model's tiles, run by `inference`.
+    pub fn new(inference: std::sync::Arc<Inference>) -> Self {
+        DustTiles { inference }
+    }
+}
+
+impl TileRunner for DustTiles {
+    fn ready(&self) -> Result<String, String> {
+        match self.inference.dust_status() {
+            UpscaleStatus::Ready { model, .. } => Ok(model),
+            UpscaleStatus::Unavailable { reason } => Err(reason),
+        }
+    }
+
+    fn context(&self) -> u32 {
+        0
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        let side = u64::from(self.inference.dust_tile());
+        side * side
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn blends(&self) -> bool {
+        true
+    }
+
+    fn windows(&self) -> Option<Windows> {
+        Some(Windows::quarter_overlap(self.inference.dust_tile()))
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        self.inference.start_dust_tile(rgb, w, h).map(|job| Box::new(job) as Box<dyn RunningTile>).map_err(|e| e.to_string())
     }
 }
 

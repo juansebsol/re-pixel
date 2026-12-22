@@ -21,6 +21,9 @@
 //! - The network is RePixel's own, written from the published architecture and the weight files' names and shapes;
 //!   it uses none of the publisher's code. The design and measurements are in docs/design/kandinsky-imagesr.md.
 //!
+//! The crate also runs FLUX.2 \[klein\] 4B ([`KleinRunner`]), which draws a picture again without its dust and scratches:
+//! docs/design/dust-and-scratches.md.
+//!
 //! Written to the shared engine contract so it can move into craft-ai-integrations as is.
 
 #![forbid(unsafe_code)]
@@ -28,6 +31,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod config;
+mod gguf;
+mod klein;
 mod quantize;
 mod resize;
 mod runner;
@@ -37,6 +42,7 @@ mod vae;
 mod weights;
 
 pub use config::{DEFAULT_CREATIVITY, MAX_CREATIVITY, SCALES, timestep};
+pub use klein::{Instruction, KLEIN_CAPABILITY, KLEIN_FILE, KLEIN_MODEL_ID, KLEIN_MODEL_LABEL, KLEIN_TILE, KLEIN_VAE_FILE, KleinRunner, LoadedKlein};
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
 pub use runner::{DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers};
@@ -96,5 +102,7 @@ impl From<candle_core::Error> for Fault {
 
 /// The runners this crate offers, for an `EngineRegistry`.
 pub fn runners() -> Vec<Arc<dyn craft_ai_engine::ModelRunner>> {
-    DiffusionRunner::new().map(|r| vec![Arc::new(r) as Arc<dyn craft_ai_engine::ModelRunner>]).unwrap_or_default()
+    let fine_detail = DiffusionRunner::new().ok().map(|r| Arc::new(r) as Arc<dyn craft_ai_engine::ModelRunner>);
+    let klein = KleinRunner::new().ok().map(|r| Arc::new(r) as Arc<dyn craft_ai_engine::ModelRunner>);
+    fine_detail.into_iter().chain(klein).collect()
 }

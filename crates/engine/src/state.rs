@@ -136,6 +136,9 @@ pub struct ResultInfo {
     /// How many faces were restored (0 when face restoration was off).
     #[serde(default)]
     pub faces: u32,
+    /// How many pixels removing dust and scratches changed (0: it found none); absent when it was off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dust_pixels: Option<u64>,
     /// The part of the image it was made from; the whole image when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Region>,
