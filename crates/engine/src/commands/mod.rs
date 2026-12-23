@@ -5,8 +5,8 @@
 //! the code that runs them, never before.
 
 use repixel_core::{
-    ComparisonMode, CropRatio, Dimensions, DustRemoval, ExportSpec, FaceRestore, ImageId, JobId, Orientation, PhotoVersion, Region, ScaleRequest, SourceDetail,
-    Straighten, UpscaleModel,
+    Colorize, ComparisonMode, CropRatio, Dimensions, DustRemoval, ExportSpec, FaceRestore, ImageId, JobId, Orientation, PhotoVersion, Region, ScaleRequest,
+    SourceDetail, Straighten, UpscaleModel,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -106,6 +106,12 @@ pub enum Command {
     /// Sets whether dust and scratches are removed, and whether anything else is done (needs the dust model).
     #[serde(rename = "enhance.set_dust")]
     EnhanceSetDust { dust: DustRemoval },
+    /// Sets whether a black and white picture is colorized, and whether anything else is done (needs the dust model).
+    #[serde(rename = "enhance.set_colorize")]
+    EnhanceSetColorize { colorize: Colorize },
+    /// Sets how strong the colours of a colorized picture are, 0 to 100 percent of what the model draws.
+    #[serde(rename = "enhance.set_color_strength")]
+    EnhanceSetColorStrength { amount: u8 },
     /// Sets how much new detail the fine-detail model draws, 0 to 8 (other models ignore it).
     #[serde(rename = "enhance.set_creativity")]
     EnhanceSetCreativity { level: u8 },
@@ -242,8 +248,8 @@ pub enum DownloadModel {
     Text,
     /// The compression-repair model (1xDeJPG RealPLKSR).
     Compression,
-    /// The model that removes dust and scratches (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB; a Mac with
-    /// 16 GB, or a Windows PC with 16 GB and a graphics card with 4 GB of its own).
+    /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB; a
+    /// Mac with 16 GB, or a Windows PC with 16 GB and a graphics card with 4 GB of its own).
     Dust,
     /// The face restorer (GFPGAN v1.4) with its face finder (YuNet).
     Faces,
@@ -462,6 +468,20 @@ pub const COMMANDS: &[CommandInfo] = &[
         needs_selection: false,
     },
     CommandInfo {
+        id: "enhance.set_colorize",
+        summary: "Set whether a black and white picture is colorized (needs the dust model, which does both; the colors are a guess, not the ones that were there): off, first (then the picture is enlarged) or only (nothing else is done: the picture keeps its size and its light)",
+        kind: CommandKind::Change,
+        args: Some(r#"{"colorize": "off" | "first" | "only"}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
+        id: "enhance.set_color_strength",
+        summary: "Set how strong the colors of a colorized picture are, 0 (none) to 100 percent (as the model draws them; default 75)",
+        kind: CommandKind::Change,
+        args: Some(r#"{"amount": 75}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
         id: "enhance.apply_to_all",
         summary: "Give every open image the selected image's settings (each image otherwise keeps its own)",
         kind: CommandKind::Change,
@@ -627,6 +647,8 @@ impl Command {
             Command::EnhanceSetDenoise { .. } => "enhance.set_denoise",
             Command::EnhanceSetCompression { .. } => "enhance.set_compression",
             Command::EnhanceSetDust { .. } => "enhance.set_dust",
+            Command::EnhanceSetColorize { .. } => "enhance.set_colorize",
+            Command::EnhanceSetColorStrength { .. } => "enhance.set_color_strength",
             Command::EnhanceOutputSize => "enhance.output_size",
             Command::EnhanceRun { .. } => "enhance.run",
             Command::EnhanceRunAll { .. } => "enhance.run_all",
@@ -706,9 +728,12 @@ pub enum Outcome {
         /// The whole run, when the tile time is known.
         #[serde(skip_serializing_if = "Option::is_none")]
         seconds: Option<f32>,
-        /// Removing dust and scratches first, when that is on. When nothing else is done, `passes` and `tiles` are 0.
+        /// Removing dust and scratches first, when that is on. When the picture is not enlarged, `passes` and `tiles` are 0.
         #[serde(skip_serializing_if = "Option::is_none")]
         dust: Option<DustEstimate>,
+        /// Colorizing after that, when it is on.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        colorize: Option<ColorizeEstimate>,
     },
     /// Whether each model can run: `upscale` is the General model, `web_photo` the web-photo model, `faces` the face
     /// restorer.
@@ -719,7 +744,7 @@ pub enum Outcome {
         denoise: bool,
         /// Whether compression can be repaired.
         compression: Availability,
-        /// Whether dust and scratches can be removed.
+        /// Whether dust and scratches can be removed, and pictures colorized (one model does both).
         dust: Availability,
     },
     /// A background job was queued.
@@ -763,6 +788,14 @@ pub struct DustEstimate {
     /// Seconds a tile takes, once measured in this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds_per_tile: Option<f32>,
+}
+
+/// What colorizing would take: one run of the model, whatever the picture's size.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ColorizeEstimate {
+    /// Its seconds, once measured in this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f32>,
 }
 
 /// What installing a large model needs of this computer, what it has, and how long the model typically takes.
@@ -942,6 +975,8 @@ mod tests {
             Command::EnhanceSetDenoise { amount: 50 },
             Command::EnhanceSetCompression { amount: 60 },
             Command::EnhanceSetDust { dust: DustRemoval::First },
+            Command::EnhanceSetColorize { colorize: Colorize::Only },
+            Command::EnhanceSetColorStrength { amount: 60 },
             Command::EnhanceSetCreativity { level: 2 },
             Command::EnhanceEstimate,
             Command::EnhanceOutputSize,

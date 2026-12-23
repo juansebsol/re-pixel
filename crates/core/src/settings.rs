@@ -1,7 +1,10 @@
 //! The settings an enhancement runs with: size, real detail, model, faces and sharpening. Each open image keeps its
 //! own, so one batch can mix models and sizes; an image opened later starts with the last settings chosen.
 
-use crate::{CoreError, DEFAULT_CREATIVITY, Dimensions, DustRemoval, FaceRestore, MAX_CREATIVITY, ScaleRequest, SourceDetail, UpscaleModel};
+use crate::{
+    Colorize, CoreError, DEFAULT_COLOR_STRENGTH, DEFAULT_CREATIVITY, Dimensions, DustRemoval, FaceRestore, MAX_CREATIVITY, ScaleRequest, SourceDetail,
+    UpscaleModel,
+};
 use serde::{Deserialize, Serialize};
 
 /// One image's enhancement settings.
@@ -25,6 +28,11 @@ pub struct EnhanceSettings {
     pub compression: u8,
     /// Whether dust and scratches are removed (needs the dust model), and whether anything else is done.
     pub dust: DustRemoval,
+    /// Whether a black and white picture is colorized (needs the dust model, which does both), and whether anything else is
+    /// done.
+    pub colorize: Colorize,
+    /// How strong its colours are, in percent of what the model draws.
+    pub color_strength: u8,
     /// How much new detail the fine-detail model draws, 0 (closest to the picture) to [`MAX_CREATIVITY`]. Other
     /// models ignore it.
     pub creativity: u8,
@@ -41,6 +49,8 @@ impl Default for EnhanceSettings {
             denoise: 100,
             compression: 0,
             dust: DustRemoval::default(),
+            colorize: Colorize::default(),
+            color_strength: DEFAULT_COLOR_STRENGTH,
             creativity: DEFAULT_CREATIVITY,
         }
     }
@@ -61,19 +71,29 @@ impl EnhanceSettings {
         if self.compression > 100 {
             return Err(CoreError::InvalidCompression(self.compression));
         }
+        if self.color_strength > 100 {
+            return Err(CoreError::InvalidColorStrength(self.color_strength));
+        }
         if self.creativity > MAX_CREATIVITY {
             return Err(CoreError::InvalidCreativity(self.creativity));
         }
         Ok(())
     }
 
-    /// The size of the result for a picture of `source`'s size: what `scale` asks for, or `source` itself when only dust
-    /// and scratches are removed.
+    /// Whether the picture is enlarged: not when removing dust and scratches or colorizing is all that is to be done.
+    pub fn enlarges(&self) -> bool {
+        self.dust != DustRemoval::Only && self.colorize != Colorize::Only
+    }
+
+    /// The size of the result for a picture of `source`'s size: what `scale` asks for, or `source` itself when the picture
+    /// is not enlarged.
     pub fn target_for(&self, source: Dimensions) -> Result<Dimensions, CoreError> {
-        match self.dust {
-            DustRemoval::Only => Ok(source),
-            DustRemoval::Off | DustRemoval::First => self.scale.target_for(source),
-        }
+        if self.enlarges() { self.scale.target_for(source) } else { Ok(source) }
+    }
+
+    /// How strong the colours are (0 to 1) when the picture is colorized, or `None` when it is not.
+    pub fn color_fraction(&self) -> Option<f32> {
+        (self.colorize != Colorize::Off).then(|| f32::from(self.color_strength.min(100)) / 100.0)
     }
 
     /// The compression repair's strength (0 to 1), or `None` when it is off.

@@ -4,7 +4,7 @@
 use craft::settings::{Location, SettingsStore};
 use craft::ui::shell::app::ShellApp as _;
 use craft::ui::testing::Fixture;
-use repixel_core::{ComparisonMode, Dimensions, DustRemoval, ExportFormat, ExportSpec};
+use repixel_core::{Colorize, ComparisonMode, Dimensions, DustRemoval, ExportFormat, ExportSpec};
 use repixel_engine::{Command, Engine, Services};
 use repixel_image_io::{DisplayImage, write_export};
 use repixel_ui_egui::commands::{AppCommands, EnhanceCommands, PanelCommands};
@@ -809,6 +809,31 @@ impl repixel_enhancement::TileRunner for NoDust {
     }
 }
 
+/// A stand-in colorizing model: it draws everything in one warm colour.
+struct Sepia;
+
+impl repixel_enhancement::TileRunner for Sepia {
+    fn ready(&self) -> Result<String, String> {
+        Ok("Color stand-in".into())
+    }
+
+    fn context(&self) -> u32 {
+        0
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        64 * 64
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn repixel_enhancement::RunningTile>, String> {
+        Ok(Box::new(Done(Some(([150, 110, 80].repeat(rgb.len() / 3), w, h)))))
+    }
+}
+
 #[test]
 fn dust_alone_is_switched_on_from_the_panel_and_runs_without_an_enlarging_model() {
     let (mut fixture, app) = window_over(Services::standard(None).with_dust(Arc::new(NoDust)), None);
@@ -833,13 +858,41 @@ fn dust_alone_is_switched_on_from_the_panel_and_runs_without_an_enlarging_model(
 }
 
 #[test]
+fn colorizing_is_switched_on_from_the_panel_and_shares_the_choice_of_changing_nothing_else_with_dust() {
+    let stand_in = Services::standard(None).with_dust(Arc::new(NoDust)).with_colorize(Arc::new(Sepia));
+    let (mut fixture, app) = window_over(stand_in, None);
+    let _picture = open_an_image(&mut fixture, &app);
+    let set = |app: &Shared| app.borrow().as_ref().map(|a| a.engine().state().current()).map(|s| (s.dust, s.colorize)).unwrap();
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Colorize"));
+    open_section(&mut fixture, "Colorize");
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Dust stand-in"));
+    let colorize = fixture.by_label("Colorize black and white").expect("the panel has the switch");
+    fixture.click(&colorize).settle();
+    assert_eq!(set(&app), (DustRemoval::Off, Colorize::Only), "no enlarging model can run, so nothing else is asked for");
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s == "Color strength"));
+    assert!(shown.iter().any(|s| s.contains("a guess")), "it says that the colors are a guess: {shown:?}");
+    if let Some(app) = app.borrow_mut().as_mut() {
+        app.dispatch(repixel_engine::Command::EnhanceSetDust { dust: DustRemoval::Only });
+    }
+    for expected in [(DustRemoval::First, Colorize::First), (DustRemoval::Only, Colorize::Only)] {
+        let only = fixture.by_label("Change nothing else").expect("then whether anything else happens");
+        fixture.click(&only).settle();
+        assert_eq!(set(&app), expected, "one choice for both");
+    }
+    run(&app, EnhanceCommands::Run);
+    let says_so = |t: &[String]| t.iter().any(|s| s.contains("not the original ones") && s.contains("75%"));
+    let shown = settle_until(&mut fixture, says_so);
+    assert!(says_so(&shown) && shown.iter().any(|s| s.starts_with("40 \u{d7} 30")), "the result keeps its size and says its colors are guessed: {shown:?}");
+}
+
+#[test]
 fn without_the_dust_model_the_panel_offers_its_download_and_shows_what_it_needs_first() {
     let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
     let _picture = open_an_image(&mut fixture, &app);
     settle_until(&mut fixture, |t| t.iter().any(|s| s == "Dust and Scratches"));
     open_section(&mut fixture, "Dust and Scratches");
-    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Download Dust Model")));
-    let label = shown.iter().find(|s| s.starts_with("Download Dust Model")).cloned().expect("its download is offered");
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Download Dust and Color Model")));
+    let label = shown.iter().find(|s| s.starts_with("Download Dust and Color Model")).cloned().expect("its download is offered");
     let button = fixture.by_label(&label).expect("the download is a button");
     fixture.click(&button).settle();
     let shown = texts(&fixture);

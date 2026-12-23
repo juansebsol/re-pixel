@@ -27,11 +27,13 @@
 // No panic path in production code: malformed input reports an error (Craft house rules).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod colorize;
 mod dust;
 mod faces;
 mod sharpen;
 mod tint;
 
+pub use colorize::colorize;
 pub use dust::{Cleaned, remove_dust};
 pub use faces::{FaceRestorer, ModelFaces, restore_faces};
 pub use sharpen::sharpen;
@@ -292,6 +294,44 @@ impl TileRunner for DustTiles {
 
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
         self.inference.start_dust_tile(rgb, w, h).map(|job| Box::new(job) as Box<dyn RunningTile>).map_err(|e| e.to_string())
+    }
+}
+
+/// The dust model through the shared AI client, told to draw in colour: the [`TileRunner`] [`colorize`] takes.
+pub struct ColorTiles {
+    inference: std::sync::Arc<Inference>,
+}
+
+impl ColorTiles {
+    /// The model's one tile in colour, run by `inference`.
+    pub fn new(inference: std::sync::Arc<Inference>) -> Self {
+        ColorTiles { inference }
+    }
+}
+
+impl TileRunner for ColorTiles {
+    fn ready(&self) -> Result<String, String> {
+        match self.inference.dust_status() {
+            UpscaleStatus::Ready { model, .. } => Ok(model),
+            UpscaleStatus::Unavailable { reason } => Err(reason),
+        }
+    }
+
+    fn context(&self) -> u32 {
+        0
+    }
+
+    fn max_tile_pixels(&self) -> u64 {
+        let side = u64::from(self.inference.dust_tile());
+        side * side
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
+        self.inference.start_colorize_tile(rgb, w, h).map(|job| Box::new(job) as Box<dyn RunningTile>).map_err(|e| e.to_string())
     }
 }
 

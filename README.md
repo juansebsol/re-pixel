@@ -39,6 +39,8 @@ compressed for this example (`samples/sample-compressed.jpg`). These screenshots
 - **Ten AI models:** seven enlarge photos, web images, art and text, and three restore ([below](#models)).
 - **Restoration:** face restoration, compression repair, denoise and sharpen.
 - **Dust and scratches:** removed from scanned film and prints, changing only the damaged pixels.
+- **Colorize:** natural colors for black and white photos, keeping their own light and detail. The colors are a guess, not
+  the original ones.
 - **Any output size:** a scale factor, or an exact width or height.
 - **Batch processing:** queue many images, enhance them all, and export as PNG or JPEG. Originals are never
   overwritten.
@@ -71,7 +73,7 @@ licence ([model licensing](docs/model-licensing.md), [model support](docs/model-
 |---|---|---|---|---|
 | Restore faces | [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN) by TencentARC, with [YuNet](https://github.com/opencv/opencv_zoo) by Shiqi Yu to find the faces | Rebuilds blurred faces; features can change a little | 349 MB | None stated for GFPGAN's weights; YuNet MIT |
 | Compression repair | [1xDeJPG RealPLKSR](https://github.com/Phhofm/models/releases/tag/1xDeJPG_realplksr_otf) by Philip Hofmann | Removes JPEG blocks and ringing before enlarging | 29 MB | CC-BY-4.0 |
-| Remove dust and scratches | [FLUX.2 \[klein\] 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) by Black Forest Labs, in 4 bits | Generative: cleans scanned film and prints; slow | 2.6 GB | Apache-2.0 |
+| Remove dust and scratches, Colorize | [FLUX.2 \[klein\] 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) by Black Forest Labs, in 4 bits | Generative: cleans scanned film and prints (slow), and colorizes black and white photos | 2.6 GB for both | Apache-2.0 |
 
 - **Photo** runs its detailed model unless Photo model is set to Faster in Preferences.
 - **Denoise** uses a second file that comes with General. **Sharpen** uses no model.
@@ -99,14 +101,14 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 
 ## System requirements
 
-| | Upscaling models | Fine detail, Remove dust and scratches |
+| | Upscaling models | Fine detail, Remove dust and scratches, Colorize |
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM |
 | **Linux** (preview) | Available; not yet measured | Not yet available. Fine detail was verified in a community test on an AMD Radeon RX 7900 XT |
 
 Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after.
-Removing dust and scratches is a 2.6 GB download. RePixel checks all of this before downloading either and tells you
+Removing dust and scratches and Colorize share one 2.6 GB download. RePixel checks all of this before downloading either and tells you
 what is missing.
 
 **Tested on**
@@ -116,6 +118,7 @@ what is missing.
 | Apple M4 | General | 1920 × 1280 → 7680 × 5120 in about 10 s |
 | Apple M4 | Fine detail | About 40 s per 1024-px tile |
 | Apple M5 Pro | Remove dust and scratches | About 18 s per 768-px tile, about 22 minutes for a 24-megapixel scan |
+| Apple M5 Pro | Colorize | About 18 s a picture of any size, 43 s for the first |
 | Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Fine detail | About 45 s per 1024-px tile, 80 s for the first. Same speed with available VRAM limited to that of a 4 GB card; not yet tested on a 4 GB card |
 | Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Remove dust and scratches | Runs; not timed yet |
 | Linux, KDE on Wayland | The app | Runs; models not measured yet |

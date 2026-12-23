@@ -1,7 +1,8 @@
 //! The engine: state, services, the command dispatcher and the event queue.
 
 use crate::commands::{
-    Availability, Command, DownloadModel, DustEstimate, FileTerms, ModelElsewhere, ModelFacts, ModelPart, Needs, Outcome, SaveTo, Skipped, UnreadCard,
+    Availability, ColorizeEstimate, Command, DownloadModel, DustEstimate, FileTerms, ModelElsewhere, ModelFacts, ModelPart, Needs, Outcome, SaveTo, Skipped,
+    UnreadCard,
 };
 use crate::error::EngineError;
 use crate::events::Event;
@@ -9,7 +10,7 @@ use crate::jobs::{EnhanceTask, Runners, Task, Timing, Update, Work, Worker};
 use crate::services::{ProbedImage, Services};
 use crate::state::{ImageEntry, JobEntry, JobKind, ResultInfo, State};
 use repixel_core::{
-    ComparisonMode, Dimensions, DustRemoval, EnhanceSettings, ExportSpec, FaceRestore, ImageId, JobId, JobState, Orientation, Region, ScaleRequest,
+    Colorize, ComparisonMode, Dimensions, DustRemoval, EnhanceSettings, ExportSpec, FaceRestore, ImageId, JobId, JobState, Orientation, Region, ScaleRequest,
     SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_image_io::DisplayImage;
@@ -54,6 +55,8 @@ pub struct Engine {
     timings: HashMap<UpscaleModel, Timing>,
     /// What a tile of removing dust and scratches took, once measured in this session.
     dust_timing: Option<Timing>,
+    /// What colorizing a picture last took in this session.
+    color_seconds: Option<f32>,
 }
 
 /// What the fine-detail model takes before anything is measured here, in seconds: a tile, sustained, and what the first
@@ -71,6 +74,7 @@ impl Engine {
             faces: services.faces.clone(),
             repair: services.repair.clone(),
             dust: services.dust.clone(),
+            colorize: services.colorize.clone(),
         });
         Engine {
             state: State::default(),
@@ -87,6 +91,7 @@ impl Engine {
             exported_from: HashMap::new(),
             timings: HashMap::new(),
             dust_timing: None,
+            color_seconds: None,
         }
     }
 
@@ -146,14 +151,14 @@ impl Engine {
         match command {
             Command::EnhanceRun { id, .. } => {
                 let image = self.target_image(*id)?;
-                if image.settings.dust != DustRemoval::Only && self.runner(image.settings.model).is_none() {
+                if image.settings.enlarges() && self.runner(image.settings.model).is_none() {
                     return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
                 }
                 if self.state.active_job(image.id, JobKind::Enhance).is_some() {
                     return Err(EngineError::Busy(image.id));
                 }
             }
-            Command::EnhanceRunSelection { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() => {
+            Command::EnhanceRunSelection { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() && self.services.colorize.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
             }
             Command::EnhanceRunSelection { .. } if self.state.selection.iter().all(|id| self.state.active_job(*id, JobKind::Enhance).is_some()) => {
@@ -164,7 +169,7 @@ impl Engine {
                 let image = self.state.image(first).ok_or(EngineError::UnknownImage(first))?;
                 return Err(if image.result.is_some() { EngineError::Released(first) } else { EngineError::NoResult(first) });
             }
-            Command::EnhanceRunAll { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() => {
+            Command::EnhanceRunAll { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() && self.services.colorize.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
             }
             Command::ModelsDownload { .. } | Command::ModelsInstallFiles { .. } if self.services.inference.is_none() => {
@@ -246,6 +251,13 @@ impl Engine {
                 Ok(self.change(|s| s.compression = amount))
             }
             Command::EnhanceSetDust { dust } => Ok(self.change(|s| s.dust = dust)),
+            Command::EnhanceSetColorize { colorize } => Ok(self.change(|s| s.colorize = colorize)),
+            Command::EnhanceSetColorStrength { amount } => {
+                if amount > 100 {
+                    return Err(repixel_core::CoreError::InvalidColorStrength(amount).into());
+                }
+                Ok(self.change(|s| s.color_strength = amount))
+            }
             Command::EnhanceSetCreativity { level } => {
                 if level > repixel_core::MAX_CREATIVITY {
                     return Err(repixel_core::CoreError::InvalidCreativity(level).into());
@@ -540,11 +552,21 @@ impl Engine {
         let settings = image.settings;
         let model = settings.model.resolve(self.state.photo_version);
         let dust = self.dust_estimate(&settings, image.input())?;
-        if settings.dust == DustRemoval::Only {
+        let colorize = settings.color_fraction().map(|_| ColorizeEstimate { seconds: self.color_expected() });
+        if !settings.enlarges() {
             // The enlarging model does not run.
-            let none =
-                Outcome::Estimate { model, scale: 1, passes: 0, tiles: 0, seconds_per_tile: None, measured: false, setup_seconds: 0.0, seconds: None, dust };
-            return Ok(none);
+            return Ok(Outcome::Estimate {
+                model,
+                scale: 1,
+                passes: 0,
+                tiles: 0,
+                seconds_per_tile: None,
+                measured: false,
+                setup_seconds: 0.0,
+                seconds: None,
+                dust,
+                colorize,
+            });
         }
         let runner = self.runner(settings.model).ok_or(EngineError::Unavailable { command: "enhance.estimate", reason: NO_AI })?;
         // A request the picture cannot take is refused as `enhance.run` refuses it; anything else is the model's. A
@@ -564,6 +586,7 @@ impl Engine {
             setup_seconds,
             seconds: expected.map(|t| t.tile * work.tiles as f32 + setup_seconds),
             dust,
+            colorize,
         })
     }
 
@@ -576,6 +599,12 @@ impl Engine {
         let same_size = ScaleRequest::Factor { factor: 1.0 };
         let work = repixel_enhancement::workload(runner.as_ref(), source, same_size, SourceDetail::Full).map_err(|e| EngineError::NotReady(e.to_string()))?;
         Ok(Some(DustEstimate { tiles: work.tiles, seconds_per_tile: self.dust_timing.map(|t| t.tile) }))
+    }
+
+    /// What colorizing a picture is expected to take: as it last did in this session, or else as a tile of dust removal,
+    /// which is the same work for the same model.
+    fn color_expected(&self) -> Option<f32> {
+        self.color_seconds.or(self.dust_timing.map(|t| t.tile))
     }
 
     /// What a tile of `model` is expected to take: as measured in this session, where it is loaded already and so
@@ -678,7 +707,7 @@ impl Engine {
         }
     }
 
-    /// Whether dust and scratches can be removed now.
+    /// Whether dust and scratches can be removed, and pictures colorized, now.
     fn dust_availability(&self) -> Availability {
         use repixel_inference::UpscaleStatus;
         match (self.services.inference.as_ref(), self.services.dust.as_ref()) {
@@ -694,13 +723,18 @@ impl Engine {
         }
     }
 
-    /// Refuses `settings` that ask for dust and scratches to be removed when they cannot be.
-    fn dust_for_run(&self, settings: &EnhanceSettings) -> Result<(), EngineError> {
-        if settings.dust == DustRemoval::Off {
-            return Ok(());
+    /// Refuses `settings` that ask for dust and scratches to be removed, or for the picture to be colorized, when that cannot
+    /// be done.
+    fn restoring_for_run(&self, settings: &EnhanceSettings) -> Result<(), EngineError> {
+        let wanted = [
+            (settings.dust != DustRemoval::Off, &self.services.dust, "Remove dust and scratches"),
+            (settings.colorize != Colorize::Off, &self.services.colorize, "Colorize"),
+        ];
+        for (_, runner, what) in wanted.into_iter().filter(|(on, ..)| *on) {
+            let runner = runner.as_ref().ok_or(EngineError::Unavailable { command: "enhance.run", reason: NO_AI })?;
+            runner.ready().map_err(|reason| EngineError::NotReady(format!("{what} is on, but its model cannot run: {reason}")))?;
         }
-        let dust = self.services.dust.as_ref().ok_or(EngineError::Unavailable { command: "enhance.run", reason: NO_AI })?;
-        dust.ready().map(drop).map_err(|reason| EngineError::NotReady(format!("Remove dust and scratches is on, but its model cannot run: {reason}")))
+        Ok(())
     }
 
     /// Whether compression can be repaired now.
@@ -751,7 +785,7 @@ impl Engine {
         // before anything downloads; where there is nothing to accept it says why and nothing starts.
         if unread_card {
             if !matches!(model, DownloadModel::FineDetail | DownloadModel::Dust) {
-                return Err(EngineError::NotReady("accept_unread_card applies only to the fine-detail and dust models.".to_owned()));
+                return Err(EngineError::NotReady("accept_unread_card applies only to the fine-detail model and the dust and color model.".to_owned()));
             }
             inference.accept_unread_card().map_err(|e| EngineError::NotReady(e.to_string()))?;
             self.events.push(Event::ModelsChanged);
@@ -850,8 +884,8 @@ impl Engine {
         let image = self.target_image(id)?.clone();
         // Refused now, not after a decode: a malformed request or a model that cannot run.
         let _ = image.settings.target_for(image.input())?;
-        self.dust_for_run(&image.settings)?;
-        if image.settings.dust == DustRemoval::Only {
+        self.restoring_for_run(&image.settings)?;
+        if !image.settings.enlarges() {
             return self.queue_enhance(&image, save, None);
         }
         if let Some(Err(reason)) = self.runner(image.settings.model).map(|u| u.ready()) {
@@ -885,6 +919,9 @@ impl Engine {
             repair,
             dust: settings.dust,
             dust_expected: self.dust_timing.map(|t| Timing { setup: 0.0, tile: t.tile }),
+            color: settings.color_fraction(),
+            color_expected: self.color_expected().map(|tile| Timing { setup: 0.0, tile }),
+            enlarge: settings.enlarges(),
             crop: image.crop,
             orientation: image.orientation,
             straighten: image.straighten,
@@ -927,8 +964,8 @@ impl Engine {
         }
         let mut planned = Vec::with_capacity(todo.len());
         for image in todo {
-            self.dust_for_run(&image.settings)?;
-            if image.settings.dust == DustRemoval::Only {
+            self.restoring_for_run(&image.settings)?;
+            if !image.settings.enlarges() {
                 planned.push((image, None));
                 continue;
             }
@@ -1067,11 +1104,15 @@ impl Engine {
                 passes,
                 faces,
                 dust,
+                color,
                 crop,
                 orientation,
                 straighten,
                 ..
             } => {
+                if let Some(seconds) = color.and_then(|c| c.seconds) {
+                    self.color_seconds = Some(seconds);
+                }
                 if let Some(tile) = dust.and_then(|d| d.tile_seconds.or(d.first_tile_seconds)) {
                     self.dust_timing = Some(Timing { setup: 0.0, tile });
                 }
@@ -1095,6 +1136,7 @@ impl Engine {
                         passes,
                         faces,
                         dust_pixels: dust.map(|d| d.pixels),
+                        color_strength: color.map(|c| (c.strength * 100.0).round() as u8),
                         crop,
                         orientation,
                         straighten,
@@ -1181,7 +1223,7 @@ fn model_label(what: repixel_inference::Downloadable) -> &'static str {
         repixel_inference::Downloadable::Upscaler(model) => model.label(),
         repixel_inference::Downloadable::Faces => "Faces",
         repixel_inference::Downloadable::Repair => "Compression repair",
-        repixel_inference::Downloadable::Dust => "Remove dust and scratches",
+        repixel_inference::Downloadable::Dust => "Dust and color",
     }
 }
 
@@ -1209,6 +1251,7 @@ mod tests {
     use crate::services::{ImageProbe, ProbeError, ProbedImage};
     use repixel_core::{CropRatio, Dimensions};
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
 
     /// Probes by file name: `w x h.png` opens at that size, anything else fails.
     struct NameProbe;
@@ -1598,6 +1641,106 @@ mod tests {
             e.execute(Command::EnhanceSetDust { dust }).unwrap();
             let refused = e.execute(Command::EnhanceRun { id: None, save: None });
             assert!(matches!(&refused, Err(EngineError::NotReady(why)) if why.contains("not installed")), "{dust:?}: {refused:?}");
+        }
+        assert!(e.state().jobs.is_empty(), "nothing was started");
+    }
+
+    /// A stand-in for the colorizing model: it draws its square in one colour, or cannot run, and counts how often it ran.
+    struct Paint(Result<String, String>, Arc<AtomicUsize>);
+
+    impl Paint {
+        fn new(ready: Result<&str, &str>) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let runs = Arc::new(AtomicUsize::new(0));
+            (Arc::new(Paint(ready.map(str::to_owned).map_err(str::to_owned), runs.clone())), runs)
+        }
+    }
+
+    impl repixel_enhancement::TileRunner for Paint {
+        fn ready(&self) -> Result<String, String> {
+            self.0.clone()
+        }
+
+        fn context(&self) -> u32 {
+            0
+        }
+
+        fn max_tile_pixels(&self) -> u64 {
+            64 * 64
+        }
+
+        fn scale(&self) -> u32 {
+            1
+        }
+
+        fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn repixel_enhancement::RunningTile>, String> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let out = [150, 110, 80].repeat(rgb.len() / 3);
+            Ok(Box::new(Tile { out: Some((out, w, h)), hold: false, cancelled: Arc::new(AtomicBool::new(false)) }))
+        }
+    }
+
+    #[test]
+    fn colorizing_alone_keeps_the_size_and_needs_no_upscaler() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paint, runs) = Paint::new(Ok("Stand-in"));
+        let mut e = Engine::new(Services::standard(None).with_colorize(paint));
+        e.execute(Command::FileOpen { paths: vec![dusty_png(dir.path())] }).unwrap();
+        e.execute(Command::EnhanceSetColorize { colorize: Colorize::Only }).unwrap();
+        assert!(e.execute(Command::EnhanceSetColorStrength { amount: 101 }).is_err());
+        e.execute(Command::EnhanceSetColorStrength { amount: 60 }).unwrap();
+        let Outcome::Estimate { tiles, colorize, .. } = e.execute(Command::EnhanceEstimate).unwrap() else { panic!("an estimate") };
+        assert_eq!((tiles, colorize.map(|c| c.seconds)), (0, Some(None)), "nothing is enlarged, and the time is not known yet");
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
+        let result = e.result(e.state().selected.unwrap()).unwrap();
+        assert_eq!(result.dimensions, Dimensions::new(40, 30).unwrap());
+        assert!(result.rgba.as_chunks::<4>().0.first().is_some_and(|p| p[0] > p[2]), "it has the model's warm colour");
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "one run for the whole picture");
+        let info = e.state().selected_image().and_then(|i| i.result.clone()).unwrap();
+        assert_eq!((info.color_strength, info.dust_pixels), (Some(60), None), "the result says that its colours are not its own");
+        let Outcome::Estimate { colorize, .. } = e.execute(Command::EnhanceEstimate).unwrap() else { panic!("an estimate") };
+        assert!(colorize.is_some_and(|c| c.seconds.is_some()), "measured by the run");
+    }
+
+    #[test]
+    fn dust_is_removed_before_a_picture_is_colorized_and_enlarged() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = Services::standard(None).with_upscaler(Nearest::new(2)).with_dust(Arc::new(Grey(Ok("Stand-in".into()))));
+        let mut e = Engine::new(services.with_colorize(Paint::new(Ok("Stand-in")).0));
+        e.execute(Command::FileOpen { paths: vec![dusty_png(dir.path())] }).unwrap();
+        e.execute(Command::EnhanceSetScale { request: ScaleRequest::Factor { factor: 2.0 } }).unwrap();
+        e.execute(Command::EnhanceSetDust { dust: DustRemoval::First }).unwrap();
+        e.execute(Command::EnhanceSetColorize { colorize: Colorize::First }).unwrap();
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
+        let result = e.result(e.state().selected.unwrap()).unwrap();
+        assert_eq!(result.dimensions, Dimensions::new(80, 60).unwrap());
+        let first = result.rgba[..3].to_vec();
+        assert!(first[0] > first[2], "it is colorized");
+        assert!(result.rgba.as_chunks::<4>().0.iter().all(|p| p.iter().zip(&first).all(|(a, b)| a.abs_diff(*b) <= 1)), "and shows no trace of the speck");
+        let info = e.state().selected_image().and_then(|i| i.result.clone()).unwrap();
+        assert!(info.color_strength.is_some() && info.dust_pixels.is_some_and(|n| n > 0), "the result says both");
+        // Asked for on its own, either one leaves the picture at its size, and both still run.
+        e.execute(Command::EnhanceSetDust { dust: DustRemoval::Only }).unwrap();
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
+        let info = e.state().selected_image().and_then(|i| i.result.clone()).unwrap();
+        assert_eq!((info.width, info.height), (40, 30));
+        assert!(info.color_strength.is_some() && info.dust_pixels.is_some());
+    }
+
+    #[test]
+    fn a_colorizing_model_that_cannot_run_refuses_the_run_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new(Services::standard(None).with_upscaler(Nearest::new(2)).with_colorize(Paint::new(Err("not installed")).0));
+        e.execute(Command::FileOpen { paths: vec![dusty_png(dir.path())] }).unwrap();
+        for colorize in [Colorize::First, Colorize::Only] {
+            e.execute(Command::EnhanceSetColorize { colorize }).unwrap();
+            let refused = e.execute(Command::EnhanceRun { id: None, save: None });
+            assert!(
+                matches!(&refused, Err(EngineError::NotReady(why)) if why.contains("Colorize") && why.contains("not installed")),
+                "{colorize:?}: {refused:?}"
+            );
         }
         assert!(e.state().jobs.is_empty(), "nothing was started");
     }

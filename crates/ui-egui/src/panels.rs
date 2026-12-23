@@ -38,8 +38,8 @@ use craft::ui::table::Table;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::{Slider, SliderScale};
 use repixel_core::{
-    ComparisonMode, CropRatio, DustRemoval, FaceRestore, ImageId, JobState, MAX_CREATIVITY, MAX_STRAIGHTEN, Orientation, Region, ScaleRequest, SourceDetail,
-    Straighten, UpscaleModel,
+    Colorize, ComparisonMode, CropRatio, DustRemoval, FaceRestore, ImageId, JobState, MAX_CREATIVITY, MAX_STRAIGHTEN, Orientation, Region, ScaleRequest,
+    SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_engine::{Availability, Command, DownloadModel, ImageEntry, JobEntry, JobKind, Outcome};
 use repixel_image_io::ColorHandling;
@@ -282,6 +282,12 @@ fn dust_line(tr: &crate::tr::Tr, outcome: &Outcome) -> Option<String> {
         ),
         None => format!("{count} \u{b7} {}", tr.t("the time left shows as it runs")),
     })
+}
+
+/// What colorizing takes, once the engine's estimate has it: "About 20 s (measured on this computer)".
+fn colorize_line(tr: &crate::tr::Tr, outcome: &Outcome) -> Option<String> {
+    let Outcome::Estimate { colorize: Some(colorize), .. } = outcome else { return None };
+    colorize.seconds.map(|s| format!("{} {} ({})", tr.t("About"), duration_text(tr, s), tr.t("measured on this computer")))
 }
 
 /// The body under a drop target for files and folders: the main column (the viewport, the view bar under it and the
@@ -671,7 +677,12 @@ pub(crate) fn queue(ui: &mut Ui, app: &mut RePixelApp) {
         .iter()
         .map(|image| {
             let settings = image.settings;
-            let planned = if settings.dust == DustRemoval::Only { tr.t("Dust and scratches only") } else { tr.t(settings.model.label()) };
+            let planned = match (settings.enlarges(), settings.dust, settings.colorize) {
+                (true, ..) => tr.t(settings.model.label()),
+                (false, DustRemoval::Off, _) => tr.t("Colorize only"),
+                (false, _, Colorize::Off) => tr.t("Dust and scratches only"),
+                (false, ..) => tr.t("Dust and scratches, colorize"),
+            };
             let faces_on = settings.faces.restore;
             let target =
                 image.result.as_ref().and_then(|r| repixel_core::Dimensions::new(r.width, r.height).ok()).or_else(|| settings.target_for(image.input()).ok());
@@ -1030,6 +1041,8 @@ pub(crate) struct Drafts {
     /// The fine-detail strength on its slider, and the level it shows.
     creativity: Option<f64>,
     creativity_of: Option<u8>,
+    color_strength: Option<f64>,
+    color_strength_of: Option<u8>,
     /// The crop's left, top, width and height, and the image size and crop they show.
     crop: [Option<f64>; 4],
     crop_of: Option<(repixel_core::Dimensions, Option<Region>)>,
@@ -1076,7 +1089,11 @@ impl Drafts {
     }
 
     fn sync(&mut self, target: Option<repixel_core::Dimensions>, levels: Levels) {
-        let Levels { face_strength, sharpen, denoise, compression, creativity } = levels;
+        let Levels { face_strength, sharpen, denoise, compression, creativity, color_strength } = levels;
+        if self.color_strength_of != Some(color_strength) {
+            self.color_strength_of = Some(color_strength);
+            self.color_strength = Some(f64::from(color_strength));
+        }
         if self.creativity_of != Some(creativity) {
             self.creativity_of = Some(creativity);
             self.creativity = Some(f64::from(creativity));
@@ -1145,6 +1162,7 @@ struct Levels {
     denoise: u8,
     compression: u8,
     creativity: u8,
+    color_strength: u8,
 }
 
 /// What the settings column asks of the app after it is drawn.
@@ -1161,9 +1179,13 @@ struct PanelEdits {
     denoise: Option<u8>,
     compression: Option<u8>,
     dust: Option<DustRemoval>,
+    colorize: Option<Colorize>,
+    color_strength: Option<u8>,
     creativity: Option<u8>,
     apply_to_all: bool,
     download: Option<DownloadModel>,
+    /// The dust and color model's download, asked for to colorize (`true`) or to remove dust.
+    dust_download: Option<bool>,
     /// The crop to set (`Some(None)` removes it).
     crop: Option<Option<Region>>,
     /// The crop frame opened.
@@ -1605,13 +1627,15 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     // A slow model's time, before it runs: asked of the engine, as the CLI asks it.
     let fine_detail = app.engine().state().current().model == UpscaleModel::FineDetail;
     let dust = app.engine().state().current().dust;
-    let estimated = if (fine_detail || dust != DustRemoval::Off) && app.unavailable(&Command::EnhanceEstimate).is_none() {
+    let colorize = app.engine().state().current().colorize;
+    let estimated = if (fine_detail || dust != DustRemoval::Off || colorize != Colorize::Off) && app.unavailable(&Command::EnhanceEstimate).is_none() {
         app.engine_query(Command::EnhanceEstimate).ok()
     } else {
         None
     };
     let estimate = estimated.as_ref().and_then(|o| estimate_line(&tr, o));
     let dust_estimate = estimated.as_ref().and_then(|o| dust_line(&tr, o));
+    let colorize_estimate = estimated.as_ref().and_then(|o| colorize_line(&tr, o));
     let (model, reason) = match app.upscale() {
         Availability::Ready { connection, model, .. } => {
             let name = if connection == model { model.clone() } else { format!("{model} \u{b7} {connection}") };
@@ -1663,10 +1687,12 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let denoise = current.denoise;
     let compression = current.compression;
     let creativity = current.creativity;
+    let color_strength = current.color_strength;
+    let enlarges = current.enlarges();
     let repair_model = app.compression().clone();
     let repair_job = latest_download(DownloadModel::Compression);
     let dust_model = app.dust().clone();
-    let dust_on = app.dust_switched_on();
+    let restores_alone = app.restores_alone();
     let dust_job = latest_download(DownloadModel::Dust);
     let dust_bytes = app.download_size(DownloadModel::Dust);
     let compression_bytes = app.download_size(DownloadModel::Compression);
@@ -1690,7 +1716,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let mut edits = PanelEdits::default();
     let mut actions: Vec<EnhanceCommands> = Vec::new();
     let mut drafts = std::mem::take(&mut app.drafts);
-    drafts.sync(target, Levels { face_strength: faces.strength, sharpen, denoise, compression, creativity });
+    drafts.sync(target, Levels { face_strength: faces.strength, sharpen, denoise, compression, creativity, color_strength });
     drafts.sync_crop(picture, crop);
     let busy = active.is_some();
     // Export counts the selected images it would write: those with a result, or all selected while none has one yet.
@@ -1750,6 +1776,11 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                         None => {}
                     }
                     let _ = Text::new(line).shade(Shade::Muted).show(ui);
+                    // A colorized result says so: nobody knows the colours that were there.
+                    if let Some(strength) = result.color_strength {
+                        let colors = format!("{} ({} {strength}%)", tr.t("Colors guessed by a generative model; they are not the original ones"), tr.t("color strength"));
+                        let _ = Text::new(colors).shade(Shade::Muted).show(ui);
+                    }
                     // A generative result says so: its detail was drawn, not recovered.
                     if let Some(level) = result.creativity {
                         let drawn = format!(
@@ -1918,17 +1949,17 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                     (Availability::Ready { model, .. }, _) => {
                         let mut remove = dust != DustRemoval::Off;
                         if Switch::new(Bind::bound(&mut remove)).label(tr.t("Remove dust and scratches")).enabled(!busy).show(ui).events.committed().is_some() {
-                            edits.dust = Some(if remove { dust_on } else { DustRemoval::Off });
+                            edits.dust = Some(dust_step(remove, restores_alone));
                         }
                         if dust != DustRemoval::Off {
-                            let mut only = dust == DustRemoval::Only;
-                            if Switch::new(Bind::bound(&mut only)).label(tr.t("Change nothing else")).enabled(!busy).show(ui).events.committed().is_some() {
-                                edits.dust = Some(if only { DustRemoval::Only } else { DustRemoval::First });
+                            if let Some(only) = nothing_else(ui, &tr, !enlarges, busy) {
+                                (edits.dust, edits.colorize) = restoring(dust, colorize, only);
                             }
-                            let note = if dust == DustRemoval::Only {
-                                tr.t("The picture keeps its size and every other pixel. The model, size, adjustments and faces are not used.")
-                            } else {
-                                tr.t("They are removed first, then the picture is enhanced.")
+                            let note = match (enlarges, colorize) {
+                                (true, Colorize::Off) => tr.t("They are removed first, then the picture is enhanced."),
+                                (true, _) => tr.t("They are removed first, then the picture is colorized and enhanced."),
+                                (false, Colorize::Off) => tr.t("The picture keeps its size and every other pixel. The model, size, adjustments and faces are not used."),
+                                (false, _) => tr.t("They are removed, then the picture is colorized. It keeps its size. The model, size, adjustments and faces are not used."),
                             };
                             let _ = Text::new(note).shade(Shade::Muted).show(ui);
                             if let Some(estimate) = &dust_estimate {
@@ -1943,12 +1974,51 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                     }
                     (Availability::Unavailable { .. }, Some(job)) => download_progress(ui, &tr, job),
                     (Availability::Unavailable { .. }, None) => {
-                        let size = dust_bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
-                        if Button::new(format!("{}{size}\u{2026}", tr.t("Download Dust Model"))).icon(IconId::new("cloud")).show(ui).clicked() {
-                            edits.download = Some(DownloadModel::Dust);
+                        if dust_download(ui, &tr, dust_bytes, dust_job.as_ref()) {
+                            edits.dust_download = Some(false);
                         }
-                        if let Some(JobEntry { state: JobState::Failed { message }, .. }) = &dust_job {
-                            let _ = Text::new(format!("{} {message}", tr.t("Download failed:"))).show(ui);
+                    }
+                }
+            });
+
+            let colorize_help = tr.t("Gives a black and white picture natural colors with a generative model. The colors are a guess, not the ones that were there: do not take them for history. The picture keeps its own light and detail; colors it already has are replaced.\nColor strength: 100% is as the model draws them, which is often too much for skin.");
+            let _ = Section::new(tr.t("Colorize")).initially_open(false).controls(|ui, _| about(ui, &tr, "Colorize", &colorize_help)).show(ui, |ui, _| {
+                match (&dust_model, dust_job.as_ref().filter(|j| !j.state.is_final())) {
+                    (Availability::Ready { model, .. }, _) => {
+                        let mut on = colorize != Colorize::Off;
+                        if Switch::new(Bind::bound(&mut on)).label(tr.t("Colorize black and white")).enabled(!busy).show(ui).events.committed().is_some() {
+                            edits.colorize = Some(colorize_step(on, restores_alone));
+                        }
+                        if colorize != Colorize::Off {
+                            let mut amount = drafts.color_strength.unwrap_or(f64::from(color_strength));
+                            let out = SliderField::new(tr.t("Color strength"), Bind::bound(&mut amount), 0.0..=100.0).step(1.0).unit("%").enabled(!busy).show(ui);
+                            drafts.color_strength = Some(amount);
+                            if let Some(amount) = out.edit.events.committed().copied() {
+                                edits.color_strength = Some(amount.round().clamp(0.0, 100.0) as u8);
+                            }
+                            if let Some(only) = nothing_else(ui, &tr, !enlarges, busy) {
+                                (edits.dust, edits.colorize) = restoring(dust, colorize, only);
+                            }
+                            let note = if enlarges {
+                                tr.t("The picture is colorized first, then enhanced. The colors are a guess, not the original ones.")
+                            } else {
+                                tr.t("The picture keeps its size. The model, size, adjustments and faces are not used. The colors are a guess, not the original ones.")
+                            };
+                            let _ = Text::new(note).shade(Shade::Muted).show(ui);
+                            if let Some(estimate) = &colorize_estimate {
+                                Field::new(tr.t("Time")).show(ui, |ui, _| {
+                                    let _ = Text::new(estimate.clone()).show(ui);
+                                });
+                            }
+                        }
+                        Field::new(tr.t("Using")).show(ui, |ui, _| {
+                            let _ = Text::new(model.clone()).show(ui);
+                        });
+                    }
+                    (Availability::Unavailable { .. }, Some(job)) => download_progress(ui, &tr, job),
+                    (Availability::Unavailable { .. }, None) => {
+                        if dust_download(ui, &tr, dust_bytes, dust_job.as_ref()) {
+                            edits.dust_download = Some(true);
                         }
                     }
                 }
@@ -2071,6 +2141,45 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     apply_edits(app, edits, target);
 }
 
+/// The switch that asks for nothing but removing dust and colorizing, whichever of the two are on. Returns its new state
+/// once it is changed.
+fn nothing_else(ui: &mut Ui, tr: &crate::tr::Tr, on: bool, busy: bool) -> Option<bool> {
+    let mut only = on;
+    Switch::new(Bind::bound(&mut only)).label(tr.t("Change nothing else")).enabled(!busy).show(ui).events.committed().is_some().then_some(only)
+}
+
+/// Removing dust switched on or off, alone or before the picture is enhanced; and colorizing.
+fn dust_step(on: bool, only: bool) -> DustRemoval {
+    match (on, only) {
+        (false, _) => DustRemoval::Off,
+        (true, true) => DustRemoval::Only,
+        (true, false) => DustRemoval::First,
+    }
+}
+
+fn colorize_step(on: bool, only: bool) -> Colorize {
+    match (on, only) {
+        (false, _) => Colorize::Off,
+        (true, true) => Colorize::Only,
+        (true, false) => Colorize::First,
+    }
+}
+
+/// Both steps, those that are on, with nothing else done (`only`) or before the picture is enhanced.
+fn restoring(dust: DustRemoval, colorize: Colorize, only: bool) -> (Option<DustRemoval>, Option<Colorize>) {
+    (Some(dust_step(dust != DustRemoval::Off, only)), Some(colorize_step(colorize != Colorize::Off, only)))
+}
+
+/// The dust and color model's download, and why the last one failed. Returns whether it was asked for.
+fn dust_download(ui: &mut Ui, tr: &crate::tr::Tr, bytes: Option<u64>, last: Option<&JobEntry>) -> bool {
+    let size = bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
+    let asked = Button::new(format!("{}{size}\u{2026}", tr.t("Download Dust and Color Model"))).icon(IconId::new("cloud")).show(ui).clicked();
+    if let Some(JobEntry { state: JobState::Failed { message }, .. }) = last {
+        let _ = Text::new(format!("{} {message}", tr.t("Download failed:"))).show(ui);
+    }
+    asked
+}
+
 /// Applies what the settings column asked for, through commands.
 fn apply_edits(app: &mut RePixelApp, edits: PanelEdits, target: Option<repixel_core::Dimensions>) {
     if let Some(model) = edits.model {
@@ -2097,6 +2206,12 @@ fn apply_edits(app: &mut RePixelApp, edits: PanelEdits, target: Option<repixel_c
     if let Some(dust) = edits.dust {
         app.dispatch(Command::EnhanceSetDust { dust });
     }
+    if let Some(colorize) = edits.colorize {
+        app.dispatch(Command::EnhanceSetColorize { colorize });
+    }
+    if let Some(amount) = edits.color_strength {
+        app.dispatch(Command::EnhanceSetColorStrength { amount });
+    }
     if let Some(amount) = edits.denoise {
         app.dispatch(Command::EnhanceSetDenoise { amount });
     }
@@ -2117,6 +2232,9 @@ fn apply_edits(app: &mut RePixelApp, edits: PanelEdits, target: Option<repixel_c
     }
     if let Some(model) = edits.download {
         app.open_download(model);
+    }
+    if let Some(colorize) = edits.dust_download {
+        app.open_dust_download(colorize);
     }
     match (edits.factor, target) {
         (Some(CUSTOM), Some(target)) => app.dispatch(Command::EnhanceSetScale { request: ScaleRequest::Width { width: target.width() } }),

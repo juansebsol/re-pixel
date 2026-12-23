@@ -1,17 +1,18 @@
-//! FLUX.2 \[klein\] 4B (Black Forest Labs, Apache-2.0) as a Craft AI engine runner that does one thing: it draws a
-//! photograph again without its dust, hairs and scratches.
+//! FLUX.2 \[klein\] 4B (Black Forest Labs, Apache-2.0) as a Craft AI engine runner that does two things ([`Edit`]): it
+//! draws a photograph again without its dust, hairs and scratches, and it draws a black and white one in colour.
 //!
-//! - A request is one square tile of [`KLEIN_TILE`] pixels as an inline PNG; the answer is the tile drawn again. The
-//!   model redraws every pixel, a little differently from the picture it was given, so its answer shows where the
-//!   damage is and what belongs there, and the caller keeps the rest of the picture (repixel-enhancement's `dust`).
+//! - A request is one square tile of [`KLEIN_TILE`] pixels as an inline PNG, and which edit to make ([`EDIT_PARAM`]);
+//!   the answer is the tile drawn again. The model redraws every pixel, a little differently from the picture it was
+//!   given, so the caller takes from its answer only what was asked for: the damaged places (repixel-enhancement's
+//!   `dust`) or the colours (its `colorize`).
 //! - Two steps from the same noise every time, so a tile always gives the same result.
 //! - The transformer runs on Burn on every computer, from the 4-bit file as it is published (2.5 GB), which the
 //!   graphics card multiplies without unpacking. Off the Mac it takes turns with the VAE ([`Turns`]), as Fine detail's
 //!   does. The VAE is Fine detail's code with this model's weights.
-//! - The model takes its instruction as the output of an 8 GB text model. RePixel only ever gives it one instruction, so
-//!   that output, worked out once, ships with it ([`Instruction`]) and the text model does not.
+//! - The model takes its instruction as the output of an 8 GB text model. RePixel only ever gives it one of two, so that
+//!   output, worked out once for each, ships with it ([`Instruction`]) and the text model does not.
 //! - The network is RePixel's own, written from the published architecture. The design and measurements are in
-//!   docs/design/dust-and-scratches.md.
+//!   docs/design/dust-and-scratches.md and docs/design/colorize.md.
 
 mod network;
 mod sampler;
@@ -26,7 +27,7 @@ use burn::tensor::{FloatDType, f16};
 use craft_ai_core::{AiError, CapabilityId, CapabilitySpec, InputRole, ModelId, ModelInfo, Output, Request};
 use craft_ai_engine::{LoadedModel, ModelRunner, RunContext};
 use craft_ai_features::GpuVendor;
-use network::{Job, Network};
+use network::{At, Job, Network};
 use sampler::Scale;
 use std::path::Path;
 use std::sync::Arc;
@@ -58,6 +59,36 @@ const MAX_VAE_BYTES: u64 = 1 << 30;
 const WORKING_BYTES_PER_PIXEL: u64 = 2048;
 const STRIP_WORKING_BYTES_PER_PIXEL: u64 = 2816;
 
+/// The request option that says which [`Edit`] to make, by its name; [`Edit::RemoveDust`] when it is left out.
+pub const EDIT_PARAM: &str = "edit";
+
+/// What the model can be asked to do with a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Edit {
+    /// Draw it without dust, hairs and scratches.
+    #[default]
+    RemoveDust,
+    /// Draw a black and white photograph in colour.
+    Colorize,
+}
+
+impl Edit {
+    /// Its name in a request.
+    pub fn name(self) -> &'static str {
+        match self {
+            Edit::RemoveDust => "remove_dust",
+            Edit::Colorize => "colorize",
+        }
+    }
+
+    /// The edit `request` asks for.
+    fn asked(request: &Request) -> Result<Edit, AiError> {
+        let Some(asked) = request.params.get(EDIT_PARAM) else { return Ok(Edit::default()) };
+        let known = [Edit::RemoveDust, Edit::Colorize].into_iter().find(|e| asked.as_str() == Some(e.name()));
+        known.ok_or_else(|| AiError::invalid(format!("This model can {} or {}.", Edit::RemoveDust.name(), Edit::Colorize.name())))
+    }
+}
+
 /// What the model is told to do, as its transformer reads it: the text model's output for one instruction, through the
 /// transformer's own first layer.
 #[derive(Debug, Clone)]
@@ -70,7 +101,17 @@ impl Instruction {
     /// "Remove the dust specks, hairs and scratches from this scanned photograph. Change nothing else.", for this
     /// model's 4B transformer: 512 tokens of 3072 numbers, in 8 bits. ATTRIBUTION.md says how it was made.
     pub fn remove_dust() -> Instruction {
-        let blocks = include_bytes!("remove-dust.q8").as_chunks::<34>().0;
+        Instruction::unpack(include_bytes!("remove-dust.q8"))
+    }
+
+    /// "Colorize this black and white photograph with natural, realistic colors. Change nothing else.", in the same form.
+    pub fn colorize() -> Instruction {
+        Instruction::unpack(include_bytes!("colorize.q8"))
+    }
+
+    /// Blocks of 32 signed bytes, each after its scale in half precision.
+    fn unpack(bytes: &[u8]) -> Instruction {
+        let blocks = bytes.as_chunks::<34>().0;
         let tokens = blocks.iter().flat_map(|[low, high, values @ ..]| {
             let scale = f16::from_le_bytes([*low, *high]).to_f32();
             values.iter().map(move |v| f32::from(i8::from_le_bytes([*v])) * scale)
@@ -84,31 +125,38 @@ impl Instruction {
     }
 }
 
-/// FLUX.2 \[klein\] 4B on the graphics card, with its one instruction.
+/// The instruction for each [`Edit`]; both the same number of tokens long.
+#[derive(Debug, Clone)]
+pub struct Instructions {
+    pub remove_dust: Instruction,
+    pub colorize: Instruction,
+}
+
+/// FLUX.2 \[klein\] 4B on the graphics card, with its instructions.
 pub struct KleinRunner {
     info: ModelInfo,
-    instruction: Arc<Instruction>,
+    instructions: Arc<Instructions>,
     tile: u32,
 }
 
 impl KleinRunner {
-    /// The runner RePixel offers: tiles of [`KLEIN_TILE`], told to remove dust and scratches.
+    /// The runner RePixel offers: tiles of [`KLEIN_TILE`], and its instructions.
     pub fn new() -> Result<Self, AiError> {
-        Self::with(Instruction::remove_dust(), KLEIN_TILE)
+        Self::with(Instructions { remove_dust: Instruction::remove_dust(), colorize: Instruction::colorize() }, KLEIN_TILE)
     }
 
-    /// The runner for another instruction or size of tile (a multiple of 16 pixels).
-    pub fn with(instruction: Instruction, tile: u32) -> Result<Self, AiError> {
+    /// The runner for other instructions or another size of tile (a multiple of 16 pixels).
+    pub fn with(instructions: Instructions, tile: u32) -> Result<Self, AiError> {
         let id = ModelId::new(KLEIN_MODEL_ID).map_err(|e| AiError::invalid(e.to_string()))?;
         let capability = CapabilityId::parse(KLEIN_CAPABILITY).map_err(|e| AiError::invalid(e.to_string()))?;
         let spec = CapabilitySpec::new(capability).accepting(InputRole::Source, 1).requiring(InputRole::Source);
-        Ok(KleinRunner { info: ModelInfo::new(id, KLEIN_MODEL_LABEL).with(spec), instruction: Arc::new(instruction), tile })
+        Ok(KleinRunner { info: ModelInfo::new(id, KLEIN_MODEL_LABEL).with(spec), instructions: Arc::new(instructions), tile })
     }
 
     /// Loads the VAE file at `vae` with the transformer ([`KLEIN_FILE`]) beside it. `turns`: whether the transformer
     /// takes turns with the VAE on the card.
     pub fn load_taking_turns(&self, vae: &Path, turns: Turns) -> Result<LoadedKlein, AiError> {
-        LoadedKlein::load(vae, &self.instruction, self.tile, turns)
+        LoadedKlein::load(vae, &self.instructions, self.tile, turns)
     }
 }
 
@@ -167,7 +215,7 @@ pub struct LoadedKlein {
 }
 
 impl LoadedKlein {
-    fn load(vae_path: &Path, instruction: &Instruction, tile: u32, turns: Turns) -> Result<LoadedKlein, AiError> {
+    fn load(vae_path: &Path, instructions: &Instructions, tile: u32, turns: Turns) -> Result<LoadedKlein, AiError> {
         let side = tile as usize;
         if side == 0 || !side.is_multiple_of(TOKEN_PIXELS) {
             return Err(AiError::invalid(format!("A tile's side must be a multiple of {TOKEN_PIXELS} pixels.")));
@@ -190,7 +238,8 @@ impl LoadedKlein {
         let (network, vae) = stream.executes(|| {
             guarded(|| {
                 let device = Device::default();
-                let job = Job { text: &instruction.tokens, grid, noise: &noise[..sampler::STEPS] };
+                let texts = [&instructions.remove_dust.tokens, &instructions.colorize.tokens].map(Vec::as_slice);
+                let job = Job { texts, grid, noise: &noise[..sampler::STEPS] };
                 let network = Network::load(&mut file, &job, &device, turns)?;
                 let layers = if turns == Turns::On { Layers::InStrips } else { Layers::Whole };
                 let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers)?;
@@ -211,16 +260,16 @@ impl LoadedKlein {
         self.tile
     }
 
-    /// Draws one RGB8 tile ([`LoadedKlein::tile`] pixels square) again without its dust and scratches.
-    pub fn clean_rgb(&self, rgb: &[u8]) -> Result<Vec<u8>, AiError> {
-        self.clean(rgb, &|| false, &|_| {})
+    /// Draws one RGB8 tile ([`LoadedKlein::tile`] pixels square) again with `edit` made.
+    pub fn draw_rgb(&self, rgb: &[u8], edit: Edit) -> Result<Vec<u8>, AiError> {
+        self.draw(rgb, edit, &|| false, &|_| {})
     }
 
-    fn clean(&self, rgb: &[u8], stop: &dyn Fn() -> bool, progress: &dyn Fn(u8)) -> Result<Vec<u8>, AiError> {
-        self.stream.executes(|| self.clean_on_its_stream(rgb, stop, progress))
+    fn draw(&self, rgb: &[u8], edit: Edit, stop: &dyn Fn() -> bool, progress: &dyn Fn(u8)) -> Result<Vec<u8>, AiError> {
+        self.stream.executes(|| self.draw_on_its_stream(rgb, edit, stop, progress))
     }
 
-    fn clean_on_its_stream(&self, rgb: &[u8], stop: &dyn Fn() -> bool, progress: &dyn Fn(u8)) -> Result<Vec<u8>, AiError> {
+    fn draw_on_its_stream(&self, rgb: &[u8], edit: Edit, stop: &dyn Fn() -> bool, progress: &dyn Fn(u8)) -> Result<Vec<u8>, AiError> {
         let side = self.tile as usize;
         let (area, grid) = (side * side, side / TOKEN_PIXELS);
         if rgb.len() != area * 3 {
@@ -235,9 +284,14 @@ impl LoadedKlein {
         let drawn = sampler::noise(patch * squares);
         let mut picture: Vec<f32> = (0..squares).flat_map(|t| drawn.iter().skip(t).step_by(squares)).copied().collect();
         let blocks = self.network.shape().blocks();
+        let text = match edit {
+            Edit::RemoveDust => 0,
+            Edit::Colorize => 1,
+        };
         for step in 0..sampler::STEPS {
             let done = |block: usize| progress(5 + (85 * (step * blocks + block) / (sampler::STEPS * blocks).max(1)) as u8);
-            let velocity = guarded(|| self.network.velocity(&picture, &source, step, stop, &done)).ok_or_else(|| card_failed("running the model"))??;
+            let velocity =
+                guarded(|| self.network.velocity(&picture, &source, At { text, step }, stop, &done)).ok_or_else(|| card_failed("running the model"))??;
             let change = self.noise[step + 1] - self.noise[step];
             picture.iter_mut().zip(velocity).for_each(|(x, v)| *x += change * v);
         }
@@ -264,11 +318,12 @@ fn scale(file: &mut Weights) -> Result<Scale, WeightsError> {
 impl LoadedModel for LoadedKlein {
     fn run(&mut self, request: &Request, ctx: &RunContext) -> Result<Vec<Output>, AiError> {
         ctx.check_cancelled()?;
+        let edit = Edit::asked(request)?;
         let (rgb, w, h) = tile_in(request)?;
         if (w, h) != (self.tile, self.tile) {
             return Err(AiError::invalid(format!("This model takes a square tile of {} pixels.", self.tile)));
         }
-        let out = self.clean(&rgb, &|| ctx.is_cancelled(), &|p| ctx.progress(p))?;
+        let out = self.draw(&rgb, edit, &|| ctx.is_cancelled(), &|p| ctx.progress(p))?;
         ctx.check_cancelled()?;
         let output = tile_out(out, self.tile)?;
         ctx.progress(100);

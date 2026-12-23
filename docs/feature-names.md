@@ -13,6 +13,7 @@ Craft's naming standard requires a trademark check (USPTO, EUIPO/TMview, WIPO) b
 | Photo model: Detailed, Faster | Preferences choice of the model Photo runs | generic words | — |
 | Adjustments, Denoise, Sharpen, Compression repair | Settings | generic words; "Compression repair" chosen over the reference app's own label | — |
 | Dust and Scratches; Remove dust and scratches; Change nothing else | Section and its two switches (2026-12-21); its tool "Remove dust and scratches" | generic words that say what the setting does; the trademark check before release still applies | — |
+| Colorize; Colorize black and white; Color strength | Section, its switch and its slider (2026-12-22) | an everyday verb that many unrelated programs use for this; the trademark check before release still applies | — |
 | Apply to All Images | Button | generic words | — |
 
 No other company's product or feature names are used in the interface. Comparisons with other products in

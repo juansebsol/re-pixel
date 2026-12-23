@@ -111,9 +111,7 @@ pub fn model_facts(what: Downloadable) -> ModelFacts {
             decoder: Some(ModelPart { name: "FLUX.2 VAE".to_owned(), maker: "Black Forest Labs".to_owned(), parameters: 84_000_000 }),
             published_precision: None,
             precision: Some("4-bit".to_owned()),
-            method: Some(
-                "Diffusion in two steps, told to remove dust and scratches. Only the places it cleaned are kept; every other pixel stays as it was.".to_owned(),
-            ),
+            method: Some("Diffusion in two steps. For dust and scratches, only the places it cleaned are kept; to colorize, only its colors.".to_owned()),
             scales: Vec::new(),
             training: Some(NOT_DESCRIBED.to_owned()),
         },

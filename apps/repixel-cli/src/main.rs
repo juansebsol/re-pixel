@@ -12,8 +12,8 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use repixel_core::{
-    CropRatio, DustRemoval, ExportFormat, ExportSpec, FaceRestore, JobId, JobState, JpegQuality, MAX_RATIO_SIDE, Orientation, PhotoVersion, Region,
-    ScaleRequest, SourceDetail, Straighten, UpscaleModel,
+    Colorize, CropRatio, DEFAULT_COLOR_STRENGTH, DustRemoval, EnhanceSettings, ExportFormat, ExportSpec, FaceRestore, JobId, JobState, JpegQuality,
+    MAX_RATIO_SIDE, Orientation, PhotoVersion, Region, ScaleRequest, SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_engine::{COMMANDS, Command, DownloadModel, Engine, JobEntry, JobKind, Outcome, Services, UnreadCard};
 use repixel_inference::Inference;
@@ -115,8 +115,16 @@ enum Cmd {
         /// Remove dust spots, hairs and scratches, as on a scan of film (slow; needs the dust model, which
         /// `models download dust` fetches): off; first, then enlarge the picture; or only, which does nothing else, so
         /// the picture keeps its size and every other pixel, and the size, model, face and sharpening options do nothing.
-        #[arg(long, value_enum, default_value_t = DustArg::Off)]
-        dust: DustArg,
+        #[arg(long, value_enum, default_value_t = StepArg::Off)]
+        dust: StepArg,
+        /// Colorize a black and white picture (needs the dust model, which does both: `models download dust` fetches it): off;
+        /// first, then enlarge the picture; or only, which does nothing else, so the picture keeps its size. The colors are a
+        /// guess, not the ones that were there; colors the picture has are replaced. Its light stays as it is.
+        #[arg(long, value_enum, default_value_t = StepArg::Off)]
+        colorize: StepArg,
+        /// How strong the colors of a colorized picture are, in percent (0: none; 100: as the model draws them).
+        #[arg(long, default_value_t = DEFAULT_COLOR_STRENGTH, value_parser = clap::value_parser!(u8).range(0..=100))]
+        color_strength: u8,
         /// Enlarge only this part of each image: its left and top edges and its width and height, in the picture's
         /// pixels once it is turned (`--rotate`, `--flip`).
         #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = parse_crop)]
@@ -163,7 +171,7 @@ enum ModelsCmd {
         /// Accept the model's terms (shown by `repixel-cli models terms`).
         #[arg(long)]
         accept_terms: bool,
-        /// Fine detail or the dust model on a Windows PC whose graphics card's memory cannot be read: you say the card
+        /// Fine detail or the dust and color model on a Windows PC whose graphics card's memory cannot be read: you say the card
         /// has at least 4 GB of its own, and install and run them on it at your own risk. Remembered for that card.
         #[arg(long)]
         accept_unread_card: bool,
@@ -213,9 +221,10 @@ enum DownloadArg {
     Text,
     /// The compression-repair model (1xDeJPG RealPLKSR by Philip Hofmann, CC-BY-4.0; needs a graphics card).
     Compression,
-    /// The model that removes dust and scratches (FLUX.2 [klein] 4B in 4 bits by Black Forest Labs, Apache-2.0): about
-    /// 2.6 GB; a Mac with Apple silicon and 16 GB of memory, or a Windows PC with 16 GB of memory and a graphics card
-    /// with 4 GB of its own.
+    /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits by Black Forest Labs,
+    /// Apache-2.0): about 2.6 GB; a Mac with Apple silicon and 16 GB of memory, or a Windows PC with 16 GB of memory and a
+    /// graphics card with 4 GB of its own. `colorize` names the same download.
+    #[value(alias = "colorize")]
     Dust,
     /// The face restorer (GFPGAN v1.4) and its face finder (YuNet).
     Faces,
@@ -242,19 +251,30 @@ impl From<DownloadArg> for DownloadModel {
     }
 }
 
+/// A step before enlarging: not done, done first, or the only thing done.
 #[derive(Clone, Copy, ValueEnum)]
-enum DustArg {
+enum StepArg {
     Off,
     First,
     Only,
 }
 
-impl From<DustArg> for DustRemoval {
-    fn from(d: DustArg) -> Self {
+impl From<StepArg> for DustRemoval {
+    fn from(d: StepArg) -> Self {
         match d {
-            DustArg::Off => DustRemoval::Off,
-            DustArg::First => DustRemoval::First,
-            DustArg::Only => DustRemoval::Only,
+            StepArg::Off => DustRemoval::Off,
+            StepArg::First => DustRemoval::First,
+            StepArg::Only => DustRemoval::Only,
+        }
+    }
+}
+
+impl From<StepArg> for Colorize {
+    fn from(c: StepArg) -> Self {
+        match c {
+            StepArg::Off => Colorize::Off,
+            StepArg::First => Colorize::First,
+            StepArg::Only => Colorize::Only,
         }
     }
 }
@@ -402,6 +422,8 @@ fn main() -> ExitCode {
             denoise,
             repair_compression,
             dust,
+            colorize,
+            color_strength,
             crop,
             crop_ratio,
             rotate,
@@ -434,6 +456,8 @@ fn main() -> ExitCode {
                 Command::EnhanceSetDenoise { amount: denoise },
                 Command::EnhanceSetCompression { amount: repair_compression },
                 Command::EnhanceSetDust { dust: dust.into() },
+                Command::EnhanceSetColorize { colorize: colorize.into() },
+                Command::EnhanceSetColorStrength { amount: color_strength },
                 Command::EnhanceSetCreativity { level: creativity },
             ];
             let crop = match (crop, crop_ratio) {
@@ -499,7 +523,8 @@ fn upscale(engine: &mut Engine, files: Vec<PathBuf>, setup: Vec<Command>, prepar
             return status;
         }
         // Before a slow model's run, what it will take, once the image is turned and cropped.
-        if engine.state().images.iter().any(|i| i.id == id && (i.settings.model == UpscaleModel::FineDetail || i.settings.dust != DustRemoval::Off))
+        let slow = |s: &EnhanceSettings| s.model == UpscaleModel::FineDetail || s.dust != DustRemoval::Off || s.colorize != Colorize::Off;
+        if engine.state().images.iter().any(|i| i.id == id && slow(&i.settings))
             && engine.execute(Command::ImageSelect { id }).is_ok()
             && let Ok(estimate) = engine.execute(Command::EnhanceEstimate)
         {
@@ -683,14 +708,19 @@ fn text(outcome: &repixel_engine::Outcome) -> String {
                 .join("\n")
         }
         Outcome::OutputSize { source, target } => format!("{source} -> {target}"),
-        Outcome::Estimate { model, scale, passes, tiles, seconds_per_tile, measured, setup_seconds, seconds, dust } => {
+        Outcome::Estimate { model, scale, passes, tiles, seconds_per_tile, measured, setup_seconds, seconds, dust, colorize } => {
             let plural = |n: u32, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
             let dust = dust.map(|d| {
                 let time = d.seconds_per_tile.map(|t| format!("; about {} (measured on this computer)", duration(t * d.tiles as f32)));
                 format!("removing dust and scratches: {}{}", plural(d.tiles, "tile"), time.unwrap_or_default())
             });
-            if let Some(dust) = dust.clone().filter(|_| *tiles == 0) {
-                return dust;
+            let colorize = colorize.map(|c| {
+                let time = c.seconds.map(|t| format!(": about {} (measured on this computer)", duration(t)));
+                format!("colorizing{}", time.unwrap_or_default())
+            });
+            let mut lines: Vec<String> = dust.into_iter().chain(colorize).collect();
+            if *tiles == 0 && !lines.is_empty() {
+                return lines.join("\n");
             }
             let mut line = format!("{}: {} at {scale}x in {}", model.label().to_lowercase(), plural(*tiles, "tile"), plural(*passes, "pass"));
             if let (Some(total), Some(tile)) = (seconds, seconds_per_tile) {
@@ -705,13 +735,14 @@ fn text(outcome: &repixel_engine::Outcome) -> String {
                 }
                 line.push(')');
             }
-            dust.map_or(line.clone(), |dust| format!("{dust}\n{line}"))
+            lines.push(line);
+            lines.join("\n")
         }
         Outcome::ModelsStatus { models, faces, denoise, compression, dust } => {
             let mut lines: Vec<String> = models.iter().map(|(model, a)| format!("{}: {}", model.label().to_lowercase(), availability(a))).collect();
             lines.push(format!("faces: {}", availability(faces)));
             lines.push(format!("compression repair: {}", availability(compression)));
-            lines.push(format!("dust and scratches: {}", availability(dust)));
+            lines.push(format!("dust and scratches, colorize: {}", availability(dust)));
             lines.push(format!("denoise strength: {}", if *denoise { "available" } else { "needs the General model's denoise weights" }));
             lines.join("\n")
         }

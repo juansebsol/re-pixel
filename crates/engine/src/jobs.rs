@@ -48,9 +48,15 @@ pub(crate) struct EnhanceTask {
     pub expected: Option<Timing>,
     /// The compression repair's strength (0 to 1) before enlarging; `None` when it is off.
     pub repair: Option<f32>,
-    /// Whether dust and scratches are removed first, or alone, and what a tile of it takes when known.
+    /// Whether dust and scratches are removed first, and what a tile of it takes when known.
     pub dust: DustRemoval,
     pub dust_expected: Option<Timing>,
+    /// How strong the colours are (0 to 1) when the picture is colorized, after its dust is removed, and what that takes when
+    /// known.
+    pub color: Option<f32>,
+    pub color_expected: Option<Timing>,
+    /// Whether the picture is enlarged after that, or nothing else is done.
+    pub enlarge: bool,
     /// The part of the source that is enhanced, in the turned picture's pixels; the whole source when `None`.
     pub crop: Option<repixel_core::Region>,
     /// How the source is turned and mirrored before it is cropped.
@@ -99,6 +105,8 @@ pub(crate) enum Update {
         faces: u32,
         /// What removing dust and scratches did, when it was on.
         dust: Option<Dusted>,
+        /// How it was colorized, when it was.
+        color: Option<Colored>,
         crop: Option<repixel_core::Region>,
         orientation: repixel_core::Orientation,
         straighten: repixel_core::Straighten,
@@ -168,6 +176,7 @@ pub(crate) struct Runners {
     pub faces: Option<Arc<dyn FaceRestorer>>,
     pub repair: Option<Arc<dyn TileRunner>>,
     pub dust: Option<Arc<dyn TileRunner>>,
+    pub colorize: Option<Arc<dyn TileRunner>>,
 }
 
 impl Worker {
@@ -280,6 +289,15 @@ pub(crate) struct Dusted {
     pub tile_seconds: Option<f32>,
 }
 
+/// How a picture was colorized.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Colored {
+    /// How strong its colours are, 0 to 1.
+    pub strength: f32,
+    /// The model's seconds, with any preparing.
+    pub seconds: Option<f32>,
+}
+
 /// Each tile's seconds as a run goes, for the time left and the estimate of the next run.
 struct Clock {
     timed: Vec<f32>,
@@ -337,47 +355,75 @@ impl Stopped {
     }
 }
 
-/// `source` without its dust and scratches, the model's name, and what changed.
-fn cleaned(
-    job: JobId,
-    source: &DisplayImage,
-    task: &EnhanceTask,
-    runners: &Runners,
-    cancel: &AtomicBool,
-    send: &dyn Fn(Update),
-) -> Result<(DisplayImage, String, Dusted), Stopped> {
-    let failed = |message: &str| Stopped::Failed(message.to_owned());
-    let runner = runners.dust.as_deref().ok_or_else(|| failed("this build cannot remove dust and scratches"))?;
-    let model = runner.ready().map_err(Stopped::Failed)?;
-    let mut clock = Clock::start();
-    let mut progress = |done: u32, total: u32| {
-        let left = clock.tick(task.dust_expected, done, total);
-        send(Update::Progress { job, done, total, left });
-    };
-    let picture = Picture { dimensions: source.dimensions, rgba: &source.rgba };
-    let out = match repixel_enhancement::remove_dust(runner, picture, cancel, &mut progress) {
-        Ok(out) => out,
-        Err(repixel_enhancement::EnhanceError::Cancelled) => return Err(Stopped::Cancelled),
-        Err(e) => return Err(Stopped::Failed(format!("removing dust and scratches: {e}"))),
-    };
-    let image = DisplayImage::from_rgba(source.dimensions, out.rgba).ok_or_else(|| failed("the result's pixels do not match its size"))?;
-    Ok((image, model, Dusted { pixels: out.changed, first_tile_seconds: clock.first(), tile_seconds: clock.mean() }))
+/// A source with what was wrong with it put right, before anything else is done to it.
+struct Restored {
+    image: DisplayImage,
+    /// The name of the model that did it, when one ran.
+    model: Option<String>,
+    dust: Option<Dusted>,
+    color: Option<Colored>,
 }
 
-/// Removes dust and scratches and does nothing else: the picture keeps its size, and every other pixel stays as it was.
-fn clean_only(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, cancel: &AtomicBool, send: &dyn Fn(Update)) -> Update {
+/// `source` without its dust and scratches, then colorized, each as `task` asks. Dust goes first, so that no speck is given
+/// a colour; both at the source's size, so that nothing after them sharpens or enlarges what they put right.
+fn restored(job: JobId, source: DisplayImage, task: &EnhanceTask, runners: &Runners, cancel: &AtomicBool, send: &dyn Fn(Update)) -> Result<Restored, Stopped> {
+    use repixel_enhancement::EnhanceError;
+    let mut out = Restored { image: source, model: None, dust: None, color: None };
+    let runner_of = |runner: &Option<Arc<dyn TileRunner>>, what: &str| {
+        let runner = runner.clone().ok_or_else(|| Stopped::Failed(format!("this build cannot {what}")))?;
+        let model = runner.ready().map_err(Stopped::Failed)?;
+        Ok((runner, model))
+    };
+    let stopped = |doing: &str, e: EnhanceError| match e {
+        EnhanceError::Cancelled => Stopped::Cancelled,
+        e => Stopped::Failed(format!("{doing}: {e}")),
+    };
+    let image = |of: &DisplayImage, rgba: Vec<u8>| {
+        DisplayImage::from_rgba(of.dimensions, rgba).ok_or_else(|| Stopped::Failed("the result's pixels do not match its size".to_owned()))
+    };
+    if task.dust != DustRemoval::Off {
+        let (runner, model) = runner_of(&runners.dust, "remove dust and scratches")?;
+        let mut clock = Clock::start();
+        let mut progress = |done: u32, total: u32| {
+            let left = clock.tick(task.dust_expected, done, total);
+            send(Update::Progress { job, done, total, left });
+        };
+        let picture = Picture { dimensions: out.image.dimensions, rgba: &out.image.rgba };
+        let clean = repixel_enhancement::remove_dust(runner.as_ref(), picture, cancel, &mut progress).map_err(|e| stopped("removing dust and scratches", e))?;
+        out.image = image(&out.image, clean.rgba)?;
+        out.dust = Some(Dusted { pixels: clean.changed, first_tile_seconds: clock.first(), tile_seconds: clock.mean() });
+        out.model = Some(model);
+    }
+    if let Some(strength) = task.color {
+        let (runner, model) = runner_of(&runners.colorize, "colorize")?;
+        let mut clock = Clock::start();
+        let mut progress = |done: u32, total: u32| {
+            let left = clock.tick(task.color_expected, done, total);
+            send(Update::Progress { job, done, total, left });
+        };
+        let picture = Picture { dimensions: out.image.dimensions, rgba: &out.image.rgba };
+        let rgba = repixel_enhancement::colorize(runner.as_ref(), picture, strength, cancel, &mut progress).map_err(|e| stopped("colorizing", e))?;
+        out.image = image(&out.image, rgba)?;
+        out.color = Some(Colored { strength, seconds: clock.first() });
+        out.model = Some(model);
+    }
+    Ok(out)
+}
+
+/// Removes dust and scratches, colorizes, or both, and does nothing else: the picture keeps its size.
+fn restore_only(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, cancel: &AtomicBool, send: &dyn Fn(Update)) -> Update {
     let started = Instant::now();
     let source = match prepared(task) {
         Ok(source) => source,
         Err(message) => return Update::Failed { job, message },
     };
-    match cleaned(job, &source, task, runners, cancel, send) {
-        Ok((result, model, dusted)) => Update::Enhanced {
+    match restored(job, source, task, runners, cancel, send) {
+        Ok(done) => Update::Enhanced {
             job,
             image,
-            result: Arc::new(result),
+            result: Arc::new(done.image),
             which: task.model,
-            model,
+            model: done.model.unwrap_or_default(),
             scale: 1,
             creativity: None,
             first_tile_seconds: None,
@@ -386,7 +432,8 @@ fn clean_only(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners,
             detail: 1,
             passes: 0,
             faces: 0,
-            dust: Some(dusted),
+            dust: done.dust,
+            color: done.color,
             crop: task.crop,
             orientation: task.orientation,
             straighten: task.straighten,
@@ -396,8 +443,8 @@ fn clean_only(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners,
 }
 
 fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, cancel: &AtomicBool, send: &dyn Fn(Update)) -> Update {
-    if task.dust == DustRemoval::Only {
-        return clean_only(job, image, task, runners, cancel, send);
+    if !task.enlarge {
+        return restore_only(job, image, task, runners, cancel, send);
     }
     let Some(model) = runners.upscalers.get(&task.model).map(|r| r.as_ref()) else {
         return Update::Failed { job, message: "this build has no upscaler installed".to_owned() };
@@ -415,13 +462,9 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
         Ok(source) => source,
         Err(message) => return Update::Failed { job, message },
     };
-    // Dust and scratches go first, at the source's size, so nothing after this sharpens or enlarges them.
-    let (source, dusted) = match task.dust {
-        DustRemoval::First => match cleaned(job, &source, task, runners, cancel, send) {
-            Ok((clean, _, dusted)) => (clean, Some(dusted)),
-            Err(stopped) => return stopped.update(job),
-        },
-        DustRemoval::Off | DustRemoval::Only => (source, None),
+    let Restored { image: source, dust, color, .. } = match restored(job, source, task, runners, cancel, send) {
+        Ok(done) => done,
+        Err(stopped) => return stopped.update(job),
     };
     // Compression repaired first, at the source's size, when it is on; its tiles count before the enlarging ones.
     let repaired = match (task.repair, runners.repair.as_deref()) {
@@ -477,7 +520,8 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
                 detail: out.detail,
                 passes: out.passes,
                 faces,
-                dust: dusted,
+                dust,
+                color,
                 crop: task.crop,
                 orientation: task.orientation,
                 straighten: task.straighten,
@@ -524,6 +568,9 @@ mod tests {
                 repair: None,
                 dust: DustRemoval::Off,
                 dust_expected: None,
+                color: None,
+                color_expected: None,
+                enlarge: true,
                 crop: None,
                 orientation: repixel_core::Orientation::default(),
                 straighten: repixel_core::Straighten::default(),

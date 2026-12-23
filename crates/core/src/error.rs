@@ -36,6 +36,9 @@ pub enum CoreError {
     /// A compression repair strength above 100 percent.
     #[error("compression repair must be between 0 and 100 percent (got {0})")]
     InvalidCompression(u8),
+    /// A color strength above 100 percent.
+    #[error("color strength must be between 0 and 100 percent (got {0})")]
+    InvalidColorStrength(u8),
 
     #[error("the fine-detail strength must be a whole number from 0 to 8 (got {0})")]
     InvalidCreativity(u8),

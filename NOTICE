@@ -36,9 +36,9 @@ their licences are listed in docs/model-licensing.md. The face model (GFPGAN v1.
 (YuNet, Shiqi Yu, OpenCV Zoo, MIT) are fetched from their publishers' own releases only when a person asks for them
 and accepts their terms.
 
-The dust model, FLUX.2 [klein] 4B by Black Forest Labs (Apache-2.0), is downloaded the same way. RePixel ships one
-table made with it, the instruction it is given (crates/upscale-diffusion/src/klein/remove-dust.q8, ATTRIBUTION.md),
-under the Apache License, Version 2.0 (LICENSE-APACHE). It holds no model weights.
+The dust and color model, FLUX.2 [klein] 4B by Black Forest Labs (Apache-2.0), is downloaded the same way. RePixel ships
+two tables made with it, the instructions it is given (crates/upscale-diffusion/src/klein/remove-dust.q8 and
+colorize.q8, ATTRIBUTION.md), under the Apache License, Version 2.0 (LICENSE-APACHE). They hold no model weights.
 
 LightCraft's face detector code (lightcraft-faces, storytold/lightcraft, MIT OR Apache-2.0) runs the face finder.
 

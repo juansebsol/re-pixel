@@ -21,8 +21,8 @@
 //! - The network is RePixel's own, written from the published architecture and the weight files' names and shapes;
 //!   it uses none of the publisher's code. The design and measurements are in docs/design/kandinsky-imagesr.md.
 //!
-//! The crate also runs FLUX.2 \[klein\] 4B ([`KleinRunner`]), which draws a picture again without its dust and scratches:
-//! docs/design/dust-and-scratches.md.
+//! The crate also runs FLUX.2 \[klein\] 4B ([`KleinRunner`]), which draws a picture again without its dust and scratches,
+//! or in colour: docs/design/dust-and-scratches.md and docs/design/colorize.md.
 //!
 //! Written to the shared engine contract so it can move into craft-ai-integrations as is.
 
@@ -42,7 +42,10 @@ mod vae;
 mod weights;
 
 pub use config::{DEFAULT_CREATIVITY, MAX_CREATIVITY, SCALES, timestep};
-pub use klein::{Instruction, KLEIN_CAPABILITY, KLEIN_FILE, KLEIN_MODEL_ID, KLEIN_MODEL_LABEL, KLEIN_TILE, KLEIN_VAE_FILE, KleinRunner, LoadedKlein};
+pub use klein::{
+    EDIT_PARAM, Edit, Instruction, Instructions, KLEIN_CAPABILITY, KLEIN_FILE, KLEIN_MODEL_ID, KLEIN_MODEL_LABEL, KLEIN_TILE, KLEIN_VAE_FILE, KleinRunner,
+    LoadedKlein,
+};
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
 pub use runner::{DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers};

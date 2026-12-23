@@ -3,7 +3,8 @@
 
 use repixel_core::{Dimensions, ScaleRequest, SourceDetail};
 use repixel_enhancement::{
-    Cleaned, EnhanceError, Picture, RunningTile, TileOptions, TilePoll, TileRunner, Windows, WithOptions, detail_scale, remove_dust, upscale, workload,
+    Cleaned, EnhanceError, Picture, RunningTile, TileOptions, TilePoll, TileRunner, Windows, WithOptions, colorize, detail_scale, remove_dust, upscale,
+    workload,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -634,6 +635,88 @@ fn a_dust_model_that_scales_and_a_cancelled_run_are_errors() {
     let px = rgba(40, 30, |_, _| 255);
     let picture = Picture { dimensions: Dimensions::new(40, 30).unwrap(), rgba: &px };
     let run = |fake: &Fake, cancel: bool| remove_dust(fake, picture, &AtomicBool::new(cancel), &mut |_, _| {});
+    assert!(matches!(run(&Fake::new(0, 2, 64), false), Err(EnhanceError::Model(_))));
+    assert!(matches!(run(&Fake::new(0, 1, 64), true), Err(EnhanceError::Cancelled)));
+}
+
+// ------------------------------------------------------------------------------------------------ colorizing
+
+/// What a colorizing model gives for a 256-pixel square: red on the left and blue on the right, and far lighter than the
+/// pictures below.
+fn red_and_blue() -> Drawing {
+    Drawing((0..256 * 256).flat_map(|i| if i % 256 < 128 { [250, 170, 160] } else { [170, 185, 250] }).collect())
+}
+
+fn colorized(runner: &dyn TileRunner, size: (u32, u32), source: &[u8], strength: f32) -> Vec<u8> {
+    let picture = Picture { dimensions: Dimensions::new(size.0, size.1).unwrap(), rgba: source };
+    colorize(runner, picture, strength, &AtomicBool::new(false), &mut |_, _| {}).unwrap()
+}
+
+/// The grey that gives as much light as `p`, by sRGB's own definition.
+fn grey_of(p: &[u8]) -> f64 {
+    let linear = |v: u8| if v <= 10 { f64::from(v) / 255.0 / 12.92 } else { ((f64::from(v) / 255.0 + 0.055) / 1.055).powf(2.4) };
+    let y = 0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2]);
+    255.0 * if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// How far apart a pixel's largest and smallest numbers are.
+fn color_in(p: &[u8]) -> i32 {
+    let (low, high) = p[..3].iter().fold((255, 0), |(low, high), v| (low.min(i32::from(*v)), high.max(i32::from(*v))));
+    high - low
+}
+
+#[test]
+fn colorizing_takes_the_drawings_colors_and_keeps_the_pictures_light_size_and_alpha() {
+    // Smaller than the model's square, and larger and far from square; every grey from black to white, and alpha.
+    for (w, h) in [(120, 90), (900, 260)] {
+        let grey: Vec<u8> = rgba(w, h, |x, y| (x + y) as u8).as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[3]]).collect();
+        let out = colorized(&red_and_blue(), (w, h), &grey, 1.0);
+        assert_eq!(out.len(), grey.len());
+        for (i, (now, was)) in out.as_chunks::<4>().0.iter().zip(grey.as_chunks::<4>().0).enumerate() {
+            let x = i as u32 % w;
+            assert_eq!(now[3], was[3], "alpha is kept");
+            assert!((grey_of(now) - f64::from(was[0])).abs() < 2.0, "{was:?} became {now:?}, which is not as light");
+            // Near black and white no colour shows, and the two meet in the middle.
+            if (60..200).contains(&was[0]) && x.abs_diff(w / 2) > w / 20 {
+                let (red, blue) = (now[0], now[2]);
+                assert!(if x < w / 2 { red > blue + 20 } else { blue > red + 20 }, "at {x} of {w}: {now:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_strength_runs_from_no_color_to_the_models_own() {
+    let (w, h) = (300, 200);
+    let grey: Vec<u8> = (0..w * h).flat_map(|i| [(40 + i % 170) as u8; 3].into_iter().chain([255])).collect();
+    let [none, some, all] = [0.0, 0.5, 1.0].map(|s| colorized(&red_and_blue(), (w, h), &grey, s));
+    assert_eq!(none, grey, "without color a grey picture comes back as it was");
+    let total = |px: &[u8]| px.as_chunks::<4>().0.iter().map(|p| i64::from(color_in(p))).sum::<i64>();
+    assert!(0 < total(&some) && total(&some) < total(&all));
+}
+
+#[test]
+fn a_speck_of_color_in_the_drawing_is_left_out() {
+    // One green pixel of the drawing, which would cover four pixels each way of this picture.
+    let mut drawing = [150, 110, 80].repeat(256 * 256);
+    drawing[(100 * 256 + 100) * 3..][..3].copy_from_slice(&[20, 220, 40]);
+    let out = colorized(&Drawing(drawing), (1024, 1024), &[120, 120, 120, 255].repeat(1024 * 1024), 1.0);
+    let (first, rest) = out.as_chunks::<4>().0.split_first().unwrap();
+    assert!(rest.iter().all(|p| p == first), "the same everywhere");
+}
+
+#[test]
+fn colors_the_picture_had_are_replaced() {
+    let green: Vec<u8> = [90, 160, 70, 255].repeat(200 * 100);
+    let out = colorized(&Drawing([128; 3].repeat(256 * 256)), (200, 100), &green, 1.0);
+    assert!(out.as_chunks::<4>().0.iter().all(|p| color_in(p) <= 1 && (grey_of(p) - grey_of(&green)).abs() < 1.0), "{:?}", &out[..4]);
+}
+
+#[test]
+fn a_colorizing_model_that_scales_and_a_cancelled_run_are_errors() {
+    let px = rgba(40, 30, |_, _| 255);
+    let picture = Picture { dimensions: Dimensions::new(40, 30).unwrap(), rgba: &px };
+    let run = |fake: &Fake, cancel: bool| colorize(fake, picture, 1.0, &AtomicBool::new(cancel), &mut |_, _| {});
     assert!(matches!(run(&Fake::new(0, 2, 64), false), Err(EnhanceError::Model(_))));
     assert!(matches!(run(&Fake::new(0, 1, 64), true), Err(EnhanceError::Cancelled)));
 }

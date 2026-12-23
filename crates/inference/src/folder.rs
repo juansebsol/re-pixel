@@ -194,7 +194,7 @@ fn model_name(what: Downloadable) -> &'static str {
         Downloadable::Upscaler(model) => model.label(),
         Downloadable::Faces => "The face model",
         Downloadable::Repair => "The compression-repair model",
-        Downloadable::Dust => "The dust model",
+        Downloadable::Dust => "The dust and color model",
     }
 }
 
