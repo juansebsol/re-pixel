@@ -7,7 +7,7 @@
 //! build folder (`cargo run`), it gets the icon's picture.
 
 use craft::egui::{Context, IconData, RawInput, Ui};
-use craft::ui::fonts::{I18nScripts, UiFonts};
+use craft::ui::fonts::{I18nScripts, SystemCandidates, UiFonts};
 use craft::ui::runtime::InstallSpec;
 use craft::ui::runtime::env::SystemReader;
 use craft::ui::runtime::frame::request_repaint_after;
@@ -15,6 +15,7 @@ use craft::ui::runtime::motion;
 use craft::ui::shell::app::{AppSpec, ShellApp, native_options};
 use craft::ui::shell::embed;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The app icon (`cargo xtask icon` makes it), for a window opened outside the app bundle.
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/repixel-1024.png");
@@ -37,12 +38,33 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
             if let Some(decision) = spec.frame {
                 install = install.frame(decision);
             }
-            let fonts = UiFonts::new(&I18nScripts);
+            let fonts = ui_fonts();
             embed::install(&cc.egui_ctx, install, &fonts).map_err(|error| format!("the runtime could not be installed: {error}"))?;
             Ok(Box::new(Driver { app: make(&cc.egui_ctx) }))
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+/// The interface font stack: egui's faces for the English interface, and installed system fonts loaded on demand
+/// for the scripts they lack. File and folder names are the user's, not the interface's, so they arrive in any
+/// script — a picture named 阳关三叠 showed as black squares on macOS, where PingFang was installed
+/// all along but nothing asked for it, because no on-demand candidates were registered and no craft-fonts faces are
+/// embedded. The OS locale orders the regional Han faces (Traditional for `zh-TW`, Simplified otherwise).
+fn ui_fonts() -> UiFonts<'static> {
+    /// Maps a language to the scripts it is written in, from craft-i18n's table.
+    static SCRIPTS: I18nScripts = I18nScripts;
+    let fonts = UiFonts::new(&SCRIPTS).on_demand(Arc::new(SystemCandidates));
+    match os_locale() {
+        Some(locale) => fonts.os_locale(&locale),
+        None => fonts,
+    }
+}
+
+/// The OS locale tag from the environment, as the other Craft apps read it. A GUI launch on macOS or Windows may
+/// carry none, in which case the Han order is the framework's default.
+fn os_locale() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
 }
 
 /// On Windows the window draws through Direct3D 12 (OpenGL where a computer has no Direct3D 12 card), not Vulkan, the
@@ -114,6 +136,30 @@ impl<A: ShellApp> eframe::App for Driver<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Han file name draws from an installed system font instead of as black squares. Machines with no Han
+    /// system font at all (some Linux installs) have nothing to load, so the test passes there without asserting.
+    #[test]
+    fn a_han_file_name_loads_a_system_font_on_demand() {
+        use craft::egui::{CentralPanel, RawInput};
+        use craft::ui::fonts::{FontCandidates, on_demand_registered};
+
+        if SystemCandidates.files("Hani", None).is_empty() {
+            return;
+        }
+        let ctx = Context::default();
+        ui_fonts().install(&ctx);
+        // The first pass paints the name with no Han face and asks the loader for one; the second has it.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    let _ = ui.label("阳关三叠");
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(!on_demand_registered(&ctx).is_empty(), "a Han system face was registered: {:?}", on_demand_registered(&ctx));
+    }
 
     /// Inside the app bundle eframe must get an empty icon, or it puts its own logo in the Dock; a window opened
     /// from a build folder gets the picture.
