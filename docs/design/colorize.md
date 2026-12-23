@@ -69,10 +69,10 @@ many pixels, and no further from the true ones. A drawing of 1 megapixel came a 
 **Enlarging the colors.** On 6000-pixel scans, plain bilinear enlarging and one that follows the picture's edges looked nearly
 the same. The plain one leaves a thin colored rim at a few hard edges, such as a flag's stripes.
 
-**Speed.** On an Apple M5 Pro (20 GPU cores, 64 GB) a picture takes 18 s, 43 s for the first, which loads the
-model. The size hardly matters: a 14062 × 10712 scan (150 megapixels) took 42 s from start to saved file, loading included.
-The peak was 6.6 GB of memory for a 2-megapixel picture and 8.6 GB for that scan. Followed by Fine detail it was
-11.8 GB, as after removing dust, because both models stay loaded.
+**Speed.** On an Apple M5 Pro (20 GPU cores, 64 GB) a picture takes 18 s. The first also loads the model: 43 s
+from the command line, 67 s in the window. The size hardly matters: a 14062 × 10712 scan (150 megapixels) took 42 s
+from start to saved file, loading included. The peak was 6.6 GB of memory for a 2-megapixel picture and 8.6 GB for that
+scan. Followed by Fine detail it was 11.8 GB, as after removing dust, because both models stay loaded.
 
 **Other models.** DDColor (Apache-2.0) is much faster and smaller, but left patches of several colors and some prints brown
 or gray. DeOldify (MIT) gave even but weak colors.
