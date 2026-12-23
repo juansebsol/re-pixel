@@ -38,7 +38,7 @@ pub use sharpen::sharpen;
 
 use craft::develop::raster::Image as Plane;
 use craft::develop::raster::resample::{Filter, resize};
-use repixel_core::{CoreError, Dimensions, NativeScale, ScalePlan, ScaleRequest, SourceDetail};
+use repixel_core::{CoreError, Dimensions, MAX_EDGE, MAX_PIXELS, NativeScale, ScalePlan, ScaleRequest, SourceDetail};
 pub use repixel_inference::TilePoll;
 use repixel_inference::{Inference, TileJob, UpscaleModel, UpscaleStatus};
 use repixel_tiling::TileError;
@@ -520,6 +520,10 @@ pub fn upscale(
     let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, (tw, th)) };
     let runner: &dyn TileRunner = &at;
     let scale = runner.scale();
+    // Resolved before any tile runs, so a request or scale the plan refuses costs no model work. (This used to be
+    // built after the passes, which is how a large picture at 2x from a 4x model ran every tile and only then
+    // failed on its intermediate size.)
+    let plan = ScalePlan::new(picture.dimensions, request, NativeScale::new(scale)?)?;
     let Passes { sizes, plans } = plan_passes(runner, start, (tw, th))?;
     let total = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
     let mut counter = Counter { done: 0, total, report: progress };
@@ -533,8 +537,6 @@ pub fn upscale(
         current = run_pass(runner, Pass { rgb: &current, size: (pw, ph), plan }, &mut counter, cancel)?;
         size = (pw * scale, ph * scale);
     }
-    let native = NativeScale::new(scale)?;
-    let plan = ScalePlan::new(picture.dimensions, request, native)?;
     let rgb = if size == (tw, th) { current } else { resample(&current, 3, (size.0 as usize, size.1 as usize), (tw as usize, th as usize), Filter::Lanczos3) };
     let alpha = translucent(picture.rgba).then(|| {
         let source: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
@@ -606,8 +608,23 @@ fn workload_at(runner: &dyn TileRunner, source: Dimensions, request: ScaleReques
 
 /// The input size of each model pass: the first at the picture's real detail size, more while one more full pass
 /// would still fall short of the target, the last shrunk so its output just reaches the target. A picture whose
-/// first pass reaches the target runs once, then is resampled to it.
+/// first pass reaches the target runs once, then is resampled to it — unless that pass's output would break the
+/// [`Dimensions`] limits the target itself fits (a 24,000 x 5,398 picture at 2x from a 4x model: a 48,000 x 10,796
+/// target from a 96,000 x 21,592 intermediate). Materialising that intermediate whole, and resampling it through
+/// float planes, is several times the target's memory for a result the limits already allow, so such a pass is
+/// shrunk first, as the last pass of a chain already is, and its output just reaches the target. The trade is
+/// supersampling: the model sees the picture at the size its output needs instead of the full source. Only a pass
+/// that reaches the target in both directions is shrunk this way; a chained or aspect-changing run keeps its
+/// sizes, and its intermediate may still be large.
 fn passes(start: (u32, u32), target: (u32, u32), scale: u32) -> Vec<(u32, u32)> {
+    if scale >= 2 {
+        let out = (u64::from(start.0) * u64::from(scale), u64::from(start.1) * u64::from(scale));
+        let reaches = out.0 >= u64::from(target.0) && out.1 >= u64::from(target.1);
+        let breaks_limits = out.0 > u64::from(MAX_EDGE) || out.1 > u64::from(MAX_EDGE) || out.0 * out.1 > MAX_PIXELS;
+        if reaches && breaks_limits {
+            return vec![(target.0.div_ceil(scale).min(start.0).max(1), target.1.div_ceil(scale).min(start.1).max(1))];
+        }
+    }
     let mut sizes = vec![start];
     let mut current = start;
     if scale < 2 {
@@ -865,6 +882,12 @@ mod tests {
         assert_eq!(passes((100, 80), (800, 640), 4), vec![(100, 80), (200, 160)], "8×: the second pass starts from a shrunk first output");
         assert_eq!(passes((156, 156), (624, 624), 4), vec![(156, 156)], "restored at its own size: one pass");
         assert!(passes((10, 10), (100_000, 100_000), 4).len() <= MAX_PASSES);
+        // 24,000 x 5,398 at 2x from a 4x model: one pass, shrunk so its output is the target, not 96,000 wide.
+        assert_eq!(passes((24_000, 5_398), (48_000, 10_796), 4), vec![(12_000, 2_699)]);
+        // The same shape within the limits keeps the full source and resamples down (the 2x case above).
+        assert_eq!(passes((6_000, 1_350), (12_000, 2_700), 4), vec![(6_000, 1_350)]);
+        // An intermediate over the pixel limit alone also shrinks: 15,000 x 15,000 at 2x, target 900 Mpx.
+        assert_eq!(passes((15_000, 15_000), (30_000, 30_000), 4), vec![(7_500, 7_500)]);
     }
 
     #[test]
