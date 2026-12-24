@@ -11,6 +11,7 @@
 // No panic path in production code: malformed input reports an error (Craft house rules).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod colorize;
 pub mod comparison;
 pub mod detail;
 pub mod dimensions;
@@ -28,6 +29,7 @@ pub mod scale;
 pub mod settings;
 pub mod straighten;
 
+pub use colorize::{Colorize, DEFAULT_COLOR_STRENGTH};
 pub use comparison::ComparisonMode;
 pub use detail::{MAX_SHRINK, SourceDetail};
 pub use dimensions::{Dimensions, MAX_EDGE, MAX_PIXELS};

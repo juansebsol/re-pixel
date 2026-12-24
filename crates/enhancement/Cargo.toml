@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-craft = { workspace = true, features = ["develop"] }
+craft = { workspace = true, features = ["color", "develop"] }
 repixel-core = { workspace = true }
 repixel-faces = { workspace = true }
 repixel-inference = { workspace = true }

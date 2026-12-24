@@ -2261,6 +2261,7 @@ dependencies = [
  "craft-behavior",
  "craft-browse",
  "craft-cms",
+ "craft-color",
  "craft-color-ui",
  "craft-develop",
  "craft-dialogs",

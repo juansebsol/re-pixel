@@ -16,7 +16,7 @@ from it; every other pixel keeps its value.
 | `only` | They are removed and nothing else runs: no enlarging model, faces, compression repair or sharpening. The size and every undamaged pixel stay |
 
 `only` exists because an enlarging model redraws the whole picture even at 1×. In the panel the setting is the switch
-"Remove dust and scratches" and, below it, "Change nothing else".
+"Remove dust and scratches" and, below it, "Change nothing else", which it shares with [Colorize](colorize.md).
 
 ## The model
 
@@ -28,8 +28,8 @@ latent channels.
   publisher's VAE, 168 MB. Nothing is converted on install. The tool is registered with the VAE's file, and the
   runner finds the transformer beside it, because the shared client refuses a `.gguf` file.
 - **Tiles.** 768 px, overlapping by a quarter, blended as Fine detail's are.
-- **The instruction.** The model reads its instruction through an 8 GB text model. RePixel gives it one instruction,
-  so that text model's output, through the transformer's first layer, ships in the crate as an 8-bit table
+- **The instruction.** The model reads its instruction through an 8 GB text model. RePixel gives it one instruction
+  here, and one more to [colorize](colorize.md), so that text model's output, through the transformer's first layer, ships in the crate as an 8-bit table
   (`remove-dust.q8`, 1.7 MB) and the text model is not needed. [ATTRIBUTION.md](../../ATTRIBUTION.md) says how it was made.
 - **Steps.** Two. The model was distilled to four; two, three and four steps marked 0.48, 0.50 and 0.49% and 0.31, 0.30
   and 0.29% of two scans, with no visible difference between them.

@@ -81,6 +81,8 @@ pub struct Services {
     pub repair: Option<Arc<dyn TileRunner>>,
     /// What redraws tiles without dust and scratches, when they are to be removed.
     pub dust: Option<Arc<dyn TileRunner>>,
+    /// What draws a black and white picture in colour, when it is to be colorized.
+    pub colorize: Option<Arc<dyn TileRunner>>,
 }
 
 impl Services {
@@ -108,6 +110,7 @@ impl Services {
         self.faces = Some(Arc::new(repixel_enhancement::ModelFaces::new(inference.clone())));
         self.repair = Some(Arc::new(repixel_enhancement::RepairTiles::new(inference.clone())));
         self.dust = Some(Arc::new(repixel_enhancement::DustTiles::new(inference.clone())));
+        self.colorize = Some(Arc::new(repixel_enhancement::ColorTiles::new(inference.clone())));
         self.inference = Some(inference);
         self
     }
@@ -126,6 +129,12 @@ impl Services {
     /// With `runner` for removing dust and scratches.
     pub fn with_dust(mut self, runner: Arc<dyn TileRunner>) -> Self {
         self.dust = Some(runner);
+        self
+    }
+
+    /// With `runner` for colorizing.
+    pub fn with_colorize(mut self, runner: Arc<dyn TileRunner>) -> Self {
+        self.colorize = Some(runner);
         self
     }
 

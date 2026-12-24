@@ -289,14 +289,14 @@ enum Blocks {
     Host(Vec<HostBlock>),
 }
 
-/// The network for one size of tile and one instruction.
+/// The network for one size of tile and its instructions.
 pub(crate) struct Network {
     shape: Shape,
     blocks: Blocks,
     image_in: Tensor<2>,
     image_out: Tensor<2>,
-    /// The instruction's tokens, `[tokens, width]`.
-    text: Tensor<2>,
+    /// Each instruction's tokens, `[tokens, width]`.
+    texts: [Tensor<2>; TEXTS],
     steps: Vec<Step>,
     /// The rotary angles' cosines and sines, `[1, tokens, head / 2, 1]`.
     cos: Tensor<4>,
@@ -308,14 +308,24 @@ pub(crate) struct Network {
     device: Device,
 }
 
+/// The instructions a network is loaded with.
+pub(crate) const TEXTS: usize = 2;
+
 /// What the network is loaded for.
 pub(crate) struct Job<'a> {
-    /// The instruction's tokens after the network's first layer, row after row.
-    pub(crate) text: &'a [f32],
+    /// Each instruction's tokens after the network's first layer, row after row; as many in each.
+    pub(crate) texts: [&'a [f32]; TEXTS],
     /// The tile's tokens along a side.
     pub(crate) grid: usize,
     /// How noisy the picture is at each step.
     pub(crate) noise: &'a [f32],
+}
+
+/// Where a run is: the instruction it follows and its step, each by its place in the [`Job`].
+#[derive(Clone, Copy)]
+pub(crate) struct At {
+    pub(crate) text: usize,
+    pub(crate) step: usize,
 }
 
 /// The rotary angles, `[tokens, head / 2]`: the instruction's tokens, the picture being drawn, the picture given.
@@ -333,10 +343,11 @@ impl Network {
     pub(crate) fn load(file: &mut Gguf, job: &Job<'_>, device: &Device, turns: Turns) -> Result<Network, WeightsError> {
         let shape = Shape::read(file)?;
         let Shape { width, head, patch, .. } = shape;
-        if job.text.is_empty() || !job.text.len().is_multiple_of(width) {
-            return Err(WeightsError::Config(format!("a width of {width}, which is not the instruction's")));
+        let numbers = job.texts[0].len();
+        if numbers == 0 || !numbers.is_multiple_of(width) || job.texts.iter().any(|t| t.len() != numbers) {
+            return Err(WeightsError::Config(format!("a width of {width}, which is not the instructions'")));
         }
-        let text = job.text.len() / width;
+        let text = numbers / width;
         let steps = steps(file, width, job.noise)?;
         let mut reader = Reader { file, shape };
         let (image_in, image_out) = (reader.matrix("img_in.weight", width, patch)?, reader.matrix("final_layer.linear.weight", patch, width)?);
@@ -354,7 +365,7 @@ impl Network {
             blocks,
             image_in: matrix(&image_in, device),
             image_out: matrix(&image_out, device),
-            text: Tensor::from_data(TensorData::new(job.text.to_vec(), [text, width]), device),
+            texts: job.texts.map(|t| Tensor::from_data(TensorData::new(t.to_vec(), [text, width]), device)),
             steps,
             cos: turned(f32::cos),
             sin: turned(f32::sin),
@@ -460,12 +471,13 @@ impl Network {
         }
     }
 
-    /// Which way the noisy picture's tokens move at step `index`. `noisy` and `source` are `grid²` tokens, row after
-    /// row. `stop` is asked between blocks; `progress` hears each finished block.
-    pub(crate) fn velocity(&self, noisy: &[f32], source: &[f32], index: usize, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize)) -> Result<Vec<f32>, Fault> {
+    /// Which way the noisy picture's tokens move `at` a step and for an instruction. `noisy` and `source` are `grid²`
+    /// tokens, row after row. `stop` is asked between blocks; `progress` hears each finished block.
+    pub(crate) fn velocity(&self, noisy: &[f32], source: &[f32], at: At, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize)) -> Result<Vec<f32>, Fault> {
         let (Shape { width, patch, .. }, squares) = (self.shape, self.grid * self.grid);
         let unfit = || Fault::Failed("the picture or the step does not fit the model".to_owned());
-        let step = self.steps.get(index).ok_or_else(unfit)?;
+        let step = self.steps.get(at.step).ok_or_else(unfit)?;
+        let text = self.texts.get(at.text).ok_or_else(unfit)?;
         if noisy.len() != squares * patch || source.len() != noisy.len() {
             return Err(unfit());
         }
@@ -482,7 +494,7 @@ impl Network {
         };
         let tokens = Tensor::<2>::from_data(TensorData::new([noisy, source].concat(), [2 * squares, patch]), &self.device);
         let _ = self.device.sync();
-        let mut state = State { pictures: tokens.matmul(self.image_in.clone()), words: self.text.clone(), joined: None };
+        let mut state = State { pictures: tokens.matmul(self.image_in.clone()), words: text.clone(), joined: None };
         let after = |block: &CardBlock, state: State, done: usize| -> Result<State, Fault> {
             if stop() {
                 return Err(Fault::Cancelled);
@@ -504,7 +516,7 @@ impl Network {
                 }
             }
         }
-        let words = self.text.dims()[0];
+        let words = text.dims()[0];
         let drawn = match state.joined {
             Some(x) => x.slice([words..words + squares, 0..width]),
             None => state.pictures.slice([0..squares, 0..width]),

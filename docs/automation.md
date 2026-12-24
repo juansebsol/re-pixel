@@ -36,6 +36,7 @@ repixel-cli models folder --default                       # back to the default 
 repixel-cli upscale --model fine-detail --creativity 2 photo.jpg   # draw new detail, gently; prints what it will take first
 repixel-cli upscale --denoise 40 --repair-compression 70 photo.jpg   # keep more grain; repair JPEG first
 repixel-cli upscale --dust only scan.png                # remove dust and scratches and change nothing else
+repixel-cli upscale --colorize only old-photo.jpg       # colorize a black and white picture and change nothing else
 repixel-cli upscale --crop 400,300,1280,720 photo.jpg   # enlarge only the 1280 × 720 part whose top-left is at 400, 300
 repixel-cli upscale --crop-ratio 16:9 photo.jpg         # enlarge only the largest centred 16:9 part
 repixel-cli upscale --rotate 90 --flip horizontal photo.jpg   # mirror, then turn a quarter clockwise, then enlarge
@@ -103,14 +104,22 @@ Engine commands for enhancement settings:
   before anything else runs; `only` removes them and changes nothing else, so the picture keeps its size and the model,
   size, faces and adjustments are not used. Refused at the run until its model can run. Results report `dust_pixels`
   (how many pixels changed), and `enhance.estimate` adds `dust` (`tiles`, and `seconds_per_tile` once measured);
+- `enhance.set_colorize` (`{"colorize":"first"}`, `"only"` or `"off"`, the default): `first` colorizes a black and white
+  picture before it is enlarged, after its dust is removed; `only` keeps its size, and the model, size, faces and
+  adjustments are not used. When this or `enhance.set_dust` is `only` nothing is enlarged, and both run when both are
+  on. The picture's light and alpha stay as they are; colors it has are replaced. It needs the dust model, and is refused
+  at the run until that can run. The colors are a guess: results report `color_strength` (the strength used), so that a
+  program can say so. `enhance.estimate` adds `colorize` (`seconds` once measured);
+- `enhance.set_color_strength` (`{"amount":75}`, the default; 0 to 100 percent of what the model draws);
 - `enhance.set_faces` (`{"faces":{"restore":true,"strength":80}}`, strength 0 to 100 percent): whether faces are
   restored after enlarging. Off by default. With it on, `enhance.run` and `enhance.run_all` are refused (with the
   reason) until the face model can run; results report `faces` (how many were restored);
 - `enhance.set_scale`.
 
 `repixel-cli upscale` takes the same as `--model general|photo|web-photo|art|text|fine-detail`, `--creativity 0-8` (4 by
-default), `--detail auto|full|2|3|4` (Auto by default), `--faces` and `--face-strength 0-100` (80 by default), and `--dust off|first|only`. Before
-each picture `fine-detail` enlarges, it prints the estimate.
+default), `--detail auto|full|2|3|4` (Auto by default), `--faces` and `--face-strength 0-100` (80 by default), `--dust off|first|only`, `--colorize off|first|only` and
+`--color-strength 0-100` (75 by default). Before each picture that `fine-detail` enlarges, or that is cleaned or colorized, it
+prints the estimate.
 
 Engine commands for enhancement:
 - `enhance.run` (`id` optional, the selected image otherwise; `save` optional, `{"spec": …, "folder": …}`, writes
@@ -138,7 +147,7 @@ Engine commands for enhancement:
 - `models.set_photo_version` (`{"version":"detailed"}` or `"faster"`): which model Photo runs for every image, as
   Preferences' Photo model sets it; an image keeps Photo as its choice, and the version is fixed when an enhancement
   is queued;
-- `models.status`: `{"models":{"general":…,"photo":…,"photo_fast":…,"web_photo":…,"art":…,"text":…},"faces":…,"denoise":true|false,"compression":…,"dust":…}`,
+- `models.status` (`dust` is for removing dust and for colorizing): `{"models":{"general":…,"photo":…,"photo_fast":…,"web_photo":…,"art":…,"text":…},"faces":…,"denoise":true|false,"compression":…,"dust":…}`,
   each an availability (`"status":"ready"` with the model and devices, or `"unavailable"` with the reason);
 - `models.download` (the same models; the face model with `{"model":"faces","accept_terms":true}`):
   downloads a model from its publishers as a background job (`"kind":"download"`, named after the model, progress in

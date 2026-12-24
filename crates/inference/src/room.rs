@@ -37,7 +37,7 @@ impl Large {
     fn name(self) -> &'static str {
         match self {
             Large::FineDetail => "Fine detail",
-            Large::Dust => "Removing dust and scratches",
+            Large::Dust => "The dust and color model",
         }
     }
 }

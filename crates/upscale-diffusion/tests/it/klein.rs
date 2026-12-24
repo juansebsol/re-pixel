@@ -6,7 +6,9 @@ use craft::image_codecs::{ChannelLayout, SampleType, decode};
 use craft_ai_core::{CapabilityId, ErrorKind, InputRole, Payload, Request};
 use craft_ai_engine::testing::check_runner_paced;
 use craft_ai_engine::{LoadedModel, RunContext};
-use repixel_upscale_diffusion::{Instruction, KLEIN_CAPABILITY, KLEIN_FILE, KLEIN_TILE, KLEIN_VAE_FILE, KleinRunner, Turns};
+use repixel_upscale_diffusion::{
+    EDIT_PARAM, Edit, Instruction, Instructions, KLEIN_CAPABILITY, KLEIN_FILE, KLEIN_TILE, KLEIN_VAE_FILE, KleinRunner, LoadedKlein, Turns,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -118,10 +120,20 @@ fn model(dir: &Path) -> PathBuf {
     path
 }
 
-/// The runner for tiles of [`TILE`], told something eight tokens long.
+/// The runner for tiles of [`TILE`], told one of two things, each eight tokens long.
 fn runner() -> KleinRunner {
     let mut values = Values(3);
-    KleinRunner::with(Instruction::from_tokens((0..8 * WIDTH).map(|_| values.next()).collect()), TILE).unwrap()
+    let mut told = || Instruction::from_tokens((0..8 * WIDTH).map(|_| values.next()).collect());
+    KleinRunner::with(Instructions { remove_dust: told(), colorize: told() }, TILE).unwrap()
+}
+
+/// The picture `loaded` draws for `request`, as RGB8.
+fn drawn_for(loaded: &mut LoadedKlein, request: &Request) -> Vec<u8> {
+    let out = loaded.run(request, &RunContext::detached()).unwrap();
+    let Payload::Inline { data, .. } = &out[0].payload else { panic!("an inline picture") };
+    let picture = decode(data).unwrap();
+    assert_eq!(picture.dimensions(), (TILE, TILE));
+    picture.convert(ChannelLayout::Rgb, SampleType::U8).into_data()
 }
 
 fn request(side: u32) -> Request {
@@ -149,13 +161,27 @@ fn a_tile_comes_back_at_its_size_the_same_every_time_and_other_sizes_are_refused
     let dir = tempfile::tempdir().unwrap();
     let mut loaded = runner().load_taking_turns(&model(dir.path()), Turns::Off).unwrap();
     let tile = scene(TILE);
-    let drawn = loaded.clean_rgb(&tile).unwrap();
-    assert_eq!(drawn, loaded.clean_rgb(&tile).unwrap(), "the noise is always the same");
-    assert_ne!(drawn, loaded.clean_rgb(&vec![90; tile.len()]).unwrap(), "the drawing follows the picture it is given");
-    let out = loaded.run(&request(TILE), &RunContext::detached()).unwrap();
-    let Payload::Inline { data, .. } = &out[0].payload else { panic!("an inline picture") };
-    assert_eq!(decode(data).unwrap().dimensions(), (TILE, TILE));
+    let draw = |tile: &[u8]| loaded.draw_rgb(tile, Edit::RemoveDust).unwrap();
+    let drawn = draw(&tile);
+    assert_eq!(drawn, draw(&tile), "the noise is always the same");
+    assert_ne!(drawn, draw(&vec![90; tile.len()]), "the drawing follows the picture it is given");
+    assert_eq!(drawn_for(&mut loaded, &request(TILE)), drawn);
     assert_eq!(loaded.run(&request(TILE / 2), &RunContext::detached()).map(|_| ()).unwrap_err().kind, ErrorKind::InvalidRequest);
+}
+
+#[test]
+fn a_request_says_which_edit_to_make_and_an_unknown_one_is_refused() {
+    if !gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut loaded = runner().load_taking_turns(&model(dir.path()), Turns::Off).unwrap();
+    let [dust, color] = [Edit::RemoveDust, Edit::Colorize].map(|e| loaded.draw_rgb(&scene(TILE), e).unwrap());
+    assert_ne!(dust, color, "each edit follows its own instruction");
+    let asking = |edit: &str| request(TILE).with_param(EDIT_PARAM, edit.into());
+    assert_eq!(drawn_for(&mut loaded, &asking(Edit::Colorize.name())), color);
+    assert_eq!(drawn_for(&mut loaded, &asking(Edit::RemoveDust.name())), dust, "one edit leaves nothing behind for the next");
+    assert_eq!(loaded.run(&asking("paint"), &RunContext::detached()).map(|_| ()).unwrap_err().kind, ErrorKind::InvalidRequest);
 }
 
 #[test]
@@ -166,7 +192,8 @@ fn taking_turns_on_the_card_draws_the_same_tile() {
     let dir = tempfile::tempdir().unwrap();
     let weights = model(dir.path());
     let [kept, turns] = [Turns::Off, Turns::On].map(|t| runner().load_taking_turns(&weights, t).unwrap());
-    let db = psnr(&turns.clean_rgb(&scene(TILE)).unwrap(), &kept.clean_rgb(&scene(TILE)).unwrap());
+    let draw = |loaded: &LoadedKlein| loaded.draw_rgb(&scene(TILE), Edit::RemoveDust).unwrap();
+    let db = psnr(&draw(&turns), &draw(&kept));
     eprintln!("taking turns: {db:.1} dB from everything on the card");
     assert!(db > 45.0, "only rounding may differ: {db:.1} dB");
 }
@@ -226,7 +253,7 @@ fn the_published_dust_model_matches_the_publishers_pipeline() {
     let runner = KleinRunner::new().unwrap();
     let model = runner.load_taking_turns(&weights, Turns::for_this_computer()).unwrap();
     let side = KLEIN_TILE as usize;
-    let drawn = model.clean_rgb(&scene(KLEIN_TILE)).unwrap();
+    let drawn = model.draw_rgb(&scene(KLEIN_TILE), Edit::RemoveDust).unwrap();
     let ours: Vec<u8> = (128..384).flat_map(|y| drawn[(y * side + 128) * 3..(y * side + 384) * 3].to_vec()).collect();
     let theirs = decode(include_bytes!("reference/klein-dust.png")).unwrap().convert(ChannelLayout::Rgb, SampleType::U8).into_data();
     let db = psnr(&ours, &theirs);

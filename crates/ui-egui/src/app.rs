@@ -44,7 +44,7 @@ use craft::window::Prefix;
 use craft::window::policy;
 use craft::window::restore::Store;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
-use repixel_core::{ComparisonMode, DustRemoval, ScaleRequest, UpscaleModel};
+use repixel_core::{Colorize, ComparisonMode, DustRemoval, ScaleRequest, UpscaleModel};
 use repixel_engine::{Availability, Command, DownloadModel, Engine, EngineError, Event, JobKind, Outcome, Services, UnreadCard};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -122,7 +122,7 @@ pub struct RePixelApp {
     denoise: bool,
     /// Whether compression can be repaired, as `models.status` last reported.
     compression: Availability,
-    /// Whether dust and scratches can be removed, as `models.status` last reported.
+    /// Whether dust and scratches can be removed, and pictures colorized, as `models.status` last reported.
     dust: Availability,
     /// The download window of a model whose terms must be accepted first (the face model's), or that needs more of
     /// the computer than room for its files (the fine-detail model's), while it is open.
@@ -133,6 +133,8 @@ pub struct RePixelApp {
     pub(crate) export_window: Option<ExportWindow>,
     /// Download jobs started from the window, and the model each makes the one in use when it is done.
     downloads_after: Vec<(repixel_core::JobId, DownloadModel)>,
+    /// Whether the dust and color model's download was last opened to colorize, not to remove dust.
+    colorize_after: bool,
     /// What each model's download fetches, in bytes, as the engine reported it at start.
     download_bytes: Vec<(DownloadModel, u64)>,
     /// When a long enhancement's progress was last announced, so it is announced every so often, not every tile.
@@ -228,6 +230,7 @@ impl RePixelApp {
             failed_download: None,
             export_window: None,
             downloads_after: Vec::new(),
+            colorize_after: false,
             download_bytes: Vec::new(),
             progress_said: None,
         };
@@ -324,21 +327,28 @@ impl RePixelApp {
         self.denoise
     }
 
-    /// Whether dust and scratches can be removed, as the engine last reported.
+    /// Whether dust and scratches can be removed, and pictures colorized, as the engine last reported.
     pub fn dust(&self) -> &Availability {
         &self.dust
     }
 
-    /// What switching the removal of dust on asks for: the picture is enhanced after it, where its enlarging model can
-    /// run, and nothing else is done where it cannot.
-    pub fn dust_switched_on(&self) -> DustRemoval {
-        if matches!(self.upscale(), Availability::Ready { .. }) { DustRemoval::First } else { DustRemoval::Only }
+    /// Whether switching on the removal of dust, or colorizing, asks for nothing else to be done: where the enlarging model
+    /// cannot run, and where the other of the two already asks for that. Otherwise the picture is enhanced after it.
+    pub fn restores_alone(&self) -> bool {
+        !self.engine.state().current().enlarges() || !matches!(self.upscale(), Availability::Ready { .. })
     }
 
-    /// Whether what the selected image's settings run first can run: its enlarging model, or the dust model when nothing
-    /// but dust and scratches is to change.
+    /// Whether what the selected image's settings need most can run: its enlarging model, or the dust and color model when
+    /// the picture is not enlarged.
     fn needed(&self) -> &Availability {
-        if self.engine.state().current().dust == DustRemoval::Only { &self.dust } else { self.upscale() }
+        if self.engine.state().current().enlarges() { self.upscale() } else { &self.dust }
+    }
+
+    /// Opens the dust and color model's download window, for colorizing or for removing dust: what is switched on when it
+    /// is installed.
+    pub(crate) fn open_dust_download(&mut self, colorize: bool) {
+        self.colorize_after = colorize;
+        self.open_download(DownloadModel::Dust);
     }
 
     /// Whether compression can be repaired, as the engine last reported.
@@ -486,8 +496,12 @@ impl RePixelApp {
                                     let _ = self.engine.execute(Command::EnhanceSetCompression { amount: 50 });
                                 }
                                 Some(DownloadModel::Dust) => {
-                                    let dust = self.dust_switched_on();
-                                    let _ = self.engine.execute(Command::EnhanceSetDust { dust });
+                                    let only = self.restores_alone();
+                                    let _ = self.engine.execute(if self.colorize_after {
+                                        Command::EnhanceSetColorize { colorize: if only { Colorize::Only } else { Colorize::First } }
+                                    } else {
+                                        Command::EnhanceSetDust { dust: if only { DustRemoval::Only } else { DustRemoval::First } }
+                                    });
                                 }
                                 None => {}
                             }
@@ -995,7 +1009,7 @@ impl RePixelApp {
         let model = window.model;
         let title = match model {
             DownloadModel::Faces => tr.t("Download Face Model"),
-            DownloadModel::Dust => tr.t("Download Dust Model"),
+            DownloadModel::Dust => tr.t("Download Dust and Color Model"),
             DownloadModel::Compression => tr.t("Download Compression Repair Model"),
             DownloadModel::General if window.denoise_only => tr.t("Download Denoise Weights"),
             // The model's name in the panel, in our own words; the facts and files below credit its publisher.
@@ -1151,7 +1165,9 @@ fn model_summary(model: DownloadModel) -> &'static str {
         DownloadModel::Compression => "Removes JPEG blocks and ringing before enlarging.",
         DownloadModel::FineDetail => "Draws new detail as it enlarges: the most detailed model, and the slowest.",
         DownloadModel::Faces => "Restores faces after enlarging.",
-        DownloadModel::Dust => "Removes dust spots, hairs and scratches, as on scanned film, and redraws only those places.",
+        DownloadModel::Dust => {
+            "Removes dust spots, hairs and scratches, as on scanned film, and redraws only those places. Also colorizes black and white pictures."
+        }
     }
 }
 

@@ -46,6 +46,7 @@ use craft_ai_core::{AppId, Binding, CapabilityId, ConsentLedger, InputRole, Payl
 use craft_ai_features::Feature;
 use craft_ai_native::secrets::EnvStore;
 use craft_ai_native::shared::SharedStore;
+use repixel_upscale_diffusion::Edit;
 use room::Large;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -191,7 +192,8 @@ pub fn repair_role() -> Result<Role, InferenceError> {
     upscale_tool_role(REPAIR_ROLE, "Repair compression")
 }
 
-/// The dust role: one tile in, the same tile redrawn without dust and scratches.
+/// The dust role: one tile in, the same tile redrawn without dust and scratches. The model behind it also draws black and
+/// white pictures in colour ([`Inference::start_colorize_tile`]), so one tool, and one download, does both.
 pub fn dust_role() -> Result<Role, InferenceError> {
     let capability = CapabilityId::parse(repixel_upscale_diffusion::KLEIN_CAPABILITY).map_err(|e| InferenceError::Setup(e.to_string()))?;
     Ok(Role { capability, ..upscale_tool_role(DUST_ROLE, "Remove dust and scratches")? })
@@ -378,8 +380,8 @@ impl Inference {
         Ok(Downloaded { model: REPAIR_LABEL.to_owned(), bound: enabled.bound })
     }
 
-    /// Whether dust and scratches can be removed now, as the shared client resolves the tool; not where this computer
-    /// does not meet its requirements ([`room`]).
+    /// Whether dust and scratches can be removed now, and black and white pictures drawn in colour, as the shared client
+    /// resolves the tool; not where this computer does not meet its requirements ([`room`]).
     pub fn dust_status(&self) -> UpscaleStatus {
         if let Err(reason) = Large::Dust.offered(&room::Computer::this_one(Some(&self.default_models))) {
             return UpscaleStatus::Unavailable { reason };
@@ -402,12 +404,24 @@ impl Inference {
     /// Starts one tile of removing dust and scratches ([`Inference::dust_tile`] square RGB8 in, the same size out,
     /// redrawn whole) as a job of the shared client.
     pub fn start_dust_tile(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<TileJob, InferenceError> {
+        self.start_edit(Edit::RemoveDust, rgb, w, h)
+    }
+
+    /// Starts one tile of drawing a black and white picture in colour, of the same size as a dust tile and by the same
+    /// model, redrawn whole.
+    pub fn start_colorize_tile(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<TileJob, InferenceError> {
+        self.start_edit(Edit::Colorize, rgb, w, h)
+    }
+
+    fn start_edit(&self, edit: Edit, rgb: Vec<u8>, w: u32, h: u32) -> Result<TileJob, InferenceError> {
         if let Err(reason) = Large::Dust.offered(&room::Computer::this_one(Some(&self.default_models))) {
             return Err(InferenceError::Run(reason));
         }
         let png = tile::encode_rgb(rgb, w, h).map_err(InferenceError::Run)?;
         let payload = Payload::inline("image/png", png).map_err(|e| InferenceError::Run(e.to_string()))?;
-        let request = Request::new(self.dust.capability.clone()).with_input(InputRole::Source, payload);
+        let request = Request::new(self.dust.capability.clone())
+            .with_input(InputRole::Source, payload)
+            .with_param(repixel_upscale_diffusion::EDIT_PARAM, serde_json::json!(edit.name()));
         let plan = self.client.plan(&self.dust, request).map_err(|e| InferenceError::Run(e.to_string()))?;
         let job = self.client.start(&plan, &ConsentLedger::default()).map_err(|e| InferenceError::Run(e.to_string()))?;
         Ok(TileJob::new(job))
@@ -418,7 +432,7 @@ impl Inference {
     pub(crate) fn install_dust_in(&self, folder: &Path) -> Result<Downloaded, InferenceError> {
         let install = |e: String| InferenceError::Install(e);
         if !repixel_upscale_diffusion::graphics_card_answers() {
-            return Err(install("removing dust and scratches needs a graphics card, and none answered".to_owned()));
+            return Err(install("the dust and color model needs a graphics card, and none answered".to_owned()));
         }
         let weights = std::path::absolute(folder.join(repixel_upscale_diffusion::KLEIN_VAE_FILE)).map_err(|e| install(e.kind().to_string()))?;
         let runner = repixel_upscale_diffusion::KleinRunner::new().map_err(|e| install(e.to_string()))?;
@@ -697,7 +711,7 @@ impl Inference {
         }
         if extension.as_deref() == Some("gguf") {
             return Err(InferenceError::Install(
-                "a .gguf file is not an upscale model. The model that removes dust and scratches installs with its own download in Dust and Scratches, or `repixel-cli models download dust`"
+                "a .gguf file is not an upscale model. The model that removes dust and adds color installs with its own download in Dust and Scratches or Colorize, or `repixel-cli models download dust`"
                     .to_owned(),
             ));
         }

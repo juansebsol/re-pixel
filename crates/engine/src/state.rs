@@ -139,6 +139,10 @@ pub struct ResultInfo {
     /// How many pixels removing dust and scratches changed (0: it found none); absent when it was off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dust_pixels: Option<u64>,
+    /// How strong its colours are, in percent of what the model drew, when it was colorized: they are a guess, not the ones
+    /// that were there. Absent when it was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_strength: Option<u8>,
     /// The part of the image it was made from; the whole image when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Region>,

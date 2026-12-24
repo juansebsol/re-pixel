@@ -28,7 +28,7 @@ pub enum Downloadable {
     Faces,
     /// The compression-repair model.
     Repair,
-    /// The model that removes dust and scratches.
+    /// The model that removes dust and scratches, and colorizes.
     Dust,
 }
 
