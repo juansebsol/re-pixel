@@ -9780,6 +9780,7 @@ dependencies = [
  "repixel-image-io",
  "repixel-inference",
  "serde",
+ "sys-locale",
  "tempfile",
  "web-time",
 ]

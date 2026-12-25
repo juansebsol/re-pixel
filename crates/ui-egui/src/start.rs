@@ -7,7 +7,8 @@
 //! build folder (`cargo run`), it gets the icon's picture.
 
 use craft::egui::{Context, IconData, RawInput, Ui};
-use craft::ui::fonts::{I18nScripts, UiFonts};
+use craft::i18n::han;
+use craft::ui::fonts::{I18nScripts, SystemCandidates, UiFonts};
 use craft::ui::runtime::InstallSpec;
 use craft::ui::runtime::env::SystemReader;
 use craft::ui::runtime::frame::request_repaint_after;
@@ -15,6 +16,7 @@ use craft::ui::runtime::motion;
 use craft::ui::shell::app::{AppSpec, ShellApp, native_options};
 use craft::ui::shell::embed;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The app icon (`cargo xtask icon` makes it), for a window opened outside the app bundle.
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/repixel-1024.png");
@@ -37,12 +39,27 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
             if let Some(decision) = spec.frame {
                 install = install.frame(decision);
             }
-            let fonts = UiFonts::new(&I18nScripts);
+            let fonts = interface_fonts(sys_locale::get_locales());
             embed::install(&cc.egui_ctx, install, &fonts).map_err(|error| format!("the runtime could not be installed: {error}"))?;
             Ok(Box::new(Driver { app: make(&cc.egui_ctx) }))
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+/// The interface's fonts: egui's own for Latin, Cyrillic and Greek, and the computer's for the other writing systems,
+/// each read when a text on screen first needs it. The interface is in English, but file and folder names are the
+/// user's and can be in any language.
+///
+/// Chinese, Japanese and Korean share characters that each writes in its own shape. `languages` are the ones the user
+/// reads, most preferred first, and the first of those three picks the shapes. They come from the system's settings:
+/// an app opened from the Dock or the Start menu has no `LANG` to read.
+fn interface_fonts(languages: impl IntoIterator<Item = String>) -> UiFonts<'static> {
+    let fonts = UiFonts::new(&I18nScripts).on_demand(Arc::new(SystemCandidates));
+    match languages.into_iter().find(|language| han(language).is_some()) {
+        Some(language) => fonts.os_locale(&language),
+        None => fonts,
+    }
 }
 
 /// On Windows the window draws through Direct3D 12 (OpenGL where a computer has no Direct3D 12 card), not Vulkan, the
@@ -114,6 +131,52 @@ impl<A: ShellApp> eframe::App for Driver<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft::egui::{CentralPanel, FontId};
+    use craft::ui::fonts::{FontCandidates, MAX_SCRIPT_READS};
+
+    /// A context that has drawn `names` with the interface's fonts for a user who reads `languages`.
+    fn drawn(languages: &[&str], names: &[&str]) -> Context {
+        let ctx = Context::default();
+        interface_fonts(languages.iter().map(|&l| l.to_owned())).install(&ctx);
+        // The fonts are installed by the first frame, and each later one can add a writing system.
+        for _ in 0..names.len() + 2 {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                CentralPanel::default().show(ui, |ui| names.iter().for_each(|&name| drop(ui.label(name))));
+            });
+            output.textures_delta.clear();
+        }
+        ctx
+    }
+
+    /// A name in a writing system this computer has no font for is left out: nothing could draw it.
+    #[test]
+    fn file_names_draw_in_the_writing_systems_the_computer_has_fonts_for() {
+        let has_font = |script: &str, name: &str| {
+            let first = name.chars().next().unwrap();
+            let files = SystemCandidates.files(script, None);
+            files.iter().take(MAX_SCRIPT_READS).filter_map(|f| std::fs::read(f).ok()).any(|font| SystemCandidates.covers(&font, first).is_some())
+        };
+        let names = [("Hani", "阳关三叠"), ("Kana", "さくら"), ("Hang", "한국어"), ("Arab", "صورة"), ("Hebr", "תמונה"), ("Thai", "ภาพ")];
+        let names: Vec<&str> = names.into_iter().filter(|(script, name)| has_font(script, name)).map(|(_, name)| name).collect();
+        let ctx = drawn(&[], &names);
+        for name in names {
+            assert!(ctx.fonts_mut(|f| name.chars().all(|c| f.has_glyph(&FontId::proportional(14.0), c))), "{name} is missing characters");
+        }
+    }
+
+    /// Not on Linux, where one font file holds every region's shapes.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_users_first_language_written_with_chinese_characters_picks_their_font() {
+        use craft::i18n::Han;
+        use craft::ui::fonts::on_demand_registered;
+
+        for (languages, region) in [(["en-US", "zh-Hant-TW", "ja-JP"], Han::Traditional), (["fr-FR", "ja-JP", "zh-Hans-CN"], Han::Japanese)] {
+            let Some(expected) = SystemCandidates.files("Hani", Some(region)).into_iter().next() else { return };
+            let fonts = on_demand_registered(&drawn(&languages, &["山"]));
+            assert_eq!(fonts.first().map(|(_, file, _)| file), Some(&expected), "{languages:?}");
+        }
+    }
 
     /// Inside the app bundle eframe must get an empty icon, or it puts its own logo in the Dock; a window opened
     /// from a build folder gets the picture.

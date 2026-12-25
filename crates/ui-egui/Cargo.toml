@@ -20,6 +20,8 @@ repixel-core = { workspace = true }
 repixel-engine = { workspace = true }
 repixel-image-io = { workspace = true }
 serde = { workspace = true }
+# The languages the user reads, which pick the shapes of Chinese characters (already in the graph through craft-i18n).
+sys-locale = "0.3"
 # The clock `ShellApp::tick` and craft-settings use (std's Instant on native targets).
 web-time = "1"
 
