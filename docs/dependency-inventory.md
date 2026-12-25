@@ -32,7 +32,8 @@ the pin, not yet added), **future** (later phases or optional), **unavailable** 
 | `craft-metadata` | craft-libs | MIT OR Apache-2.0 | facade `metadata` | Metadata preservation in exports (Phase 4) | — | **planned** (orientation already comes from the codecs) |
 | `craft-settings`, `craft-keymap`, `craft-menu` | craft-libs | MIT OR Apache-2.0 | facade `settings`, `keymap`, `menu` | Preferences, shortcuts, menu bar (Phase 1–2) | — | **planned** |
 | `craft-mcp-server`, `craft-control`, `craft-ai-agents` | craft-libs / craft-ai-integrations | MIT OR Apache-2.0 | — | `repixel-cli mcp`, launcher agents (Phase 6) | — | **future** |
-| `craft-gpu`, `craft-texture` | craft-libs | MIT OR Apache-2.0 | — | Viewport textures, large-image pyramids (Phase 2/4) | — | **future** (evaluate against `craft-imaging`) |
+| `craft-gpu` (`configure`) | craft-libs | MIT OR Apache-2.0 | facade `gpu-startup` | How the window reaches the graphics card on Windows: Direct3D 12, OpenGL where that cannot draw it, and the shader compiler that is part of Windows | facade (ui-egui) | **in use** |
+| `craft-gpu` (the rest), `craft-texture` | craft-libs | MIT OR Apache-2.0 | — | Viewport textures, large-image pyramids (Phase 2/4) | — | **future** (evaluate against `craft-imaging`) |
 | `craft-update`, `craft-suite-account` | craft-libs | MIT OR Apache-2.0 | — | Updates; never required for local processing | — | **future** |
 | `craft-testkit`, `craft-media-testkit` | craft-libs | MIT OR Apache-2.0 | — | Test fixtures | — | **future** (with `repixel-testkit`) |
 | Shared tiled image inference | — | — | — | Overlapping tiles and reconstruction for image-to-image models | — | **unavailable upstream**; RePixel's `repixel-tiling` is written for extraction |
