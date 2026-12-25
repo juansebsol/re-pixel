@@ -18,8 +18,14 @@ pub struct Card {
 pub(crate) fn this_card() -> Option<Card> {
     static CARD: OnceLock<Option<Card>> = OnceLock::new();
     CARD.get_or_init(|| {
-        let card = repixel_upscale_diffusion::graphics_card()?;
+        // Said before the card is opened: a driver that crashes there ends the app without another word.
+        log::info!("opening the graphics card for the models");
+        let Some(card) = repixel_upscale_diffusion::graphics_card() else {
+            log::info!("no graphics card answered");
+            return None;
+        };
         let memory = card.pci.and_then(|(vendor, device)| driver_memory(vendor, device));
+        log::info!("the models' graphics card is {}", card.name);
         Some(Card { name: card.name, memory })
     })
     .clone()

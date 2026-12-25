@@ -20,6 +20,7 @@ repixel-core = { workspace = true }
 repixel-engine = { workspace = true }
 repixel-image-io = { workspace = true }
 serde = { workspace = true }
+log = { workspace = true }
 # The clock `ShellApp::tick` and craft-settings use (std's Instant on native targets).
 web-time = "1"
 

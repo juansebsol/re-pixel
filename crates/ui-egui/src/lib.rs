@@ -20,6 +20,7 @@ pub mod commands;
 mod crop;
 mod download_failed;
 mod loader;
+mod log_file;
 mod menus;
 mod panels;
 mod preferences;
@@ -31,4 +32,5 @@ mod tr;
 mod viewport;
 
 pub use app::{APP_ID, RePixelApp, run};
+pub use log_file::start_log;
 pub use tr::Tr;

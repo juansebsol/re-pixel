@@ -43,11 +43,13 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Git dependencies only from storytold (shared rule 10).
+# Git dependencies only from storytold (shared rule 10), except the last one.
 allow-git = [
     "https://github.com/storytold/craft-libs",
     "https://github.com/storytold/craft-ai-integrations",
     "https://github.com/storytold/lightcraft",
     "https://github.com/storytold/egui.git",
     "https://github.com/storytold/winit.git",
+    # Until a wgpu 30.x release has its Intel fix (Cargo.toml says why).
+    "https://github.com/gfx-rs/wgpu",
 ]
