@@ -40,7 +40,8 @@ the pin, not yet added), **future** (later phases or optional), **unavailable** 
 | Upscaling runner (Real-ESRGAN / SRVGG) | — | — | — | `image.upscale` | — | **unavailable upstream**; RePixel's `repixel-upscale-candle` is written to the contract for extraction |
 
 Fonts come from storytold/craft-fonts through `CRAFT_FONTS_DIR` at build time (not a Cargo dependency); RePixel
-uses the framework's default faces and has no font pin yet.
+uses the framework's default faces and has no font pin yet. Writing systems those lack (Chinese, Arabic, Hindi and
+others, in file and folder names) draw with the fonts installed on the computer.
 
 ## Third-party crates (direct)
 
@@ -56,6 +57,7 @@ uses the framework's default faces and has no font pin yet.
 | `tempfile` (dev) | MIT OR Apache-2.0 | image-io, engine, inference, CLI, UI tests | Isolated stores and generated fixtures |
 | `eframe` 0.37 (default features off; the egui fork through `[patch]`) | MIT OR Apache-2.0 | ui-egui | Opens the window with RePixel's icon, as the Craft apps do (already in the graph through the framework) |
 | `raw-window-handle` 0.6 | MIT OR Apache-2.0 OR Zlib | ui-egui | Names the "no parent window" type craft-dialogs' `pump` takes (already in the graph through craft-dialogs) |
+| `sys-locale` 0.3 | MIT OR Apache-2.0 | ui-egui | The languages the user reads, which pick the shapes of the characters Chinese, Japanese and Korean share (already in the graph through craft-i18n) |
 | `candle-core`, `candle-nn` `=0.11.1` (default features off; `metal` and `accelerate` on macOS) | MIT OR Apache-2.0 | upscale-candle, upscale-diffusion | The network (convolutions, pixel shuffle, upsampling) on Metal and the CPU; safetensors; the safe pickle reader for `.pth` conversion; the diffusion model's transformer on Metal, its blocks quantized to 8 bits (Q8_0) as they are read. The same Candle the shared Candle engine pins |
 | `burn` `=0.22.1` (default features off; `std`, `wgpu`, `autotune`, `fusion`, and `metal` on macOS; not `persistence`, which brings an embedded database with a cloud-sync client) | MIT OR Apache-2.0 | upscale-burn, upscale-diffusion | The network on the graphics card (and the diffusion model's VAE): wgpu (Metal, Vulkan, DirectX 12), native Metal shaders on macOS, kernels chosen by measurement. The version the shared Burn engine pins. Brings the GPU stack (cubecl, wgpu) and two unmodified MPL-2.0 crates, `colored` and `buildid` (see `deny.toml` and `NOTICE`) |
 | `cubecl-environment` `=0.11.4` (default features off; `std`; not `persistence`) | MIT OR Apache-2.0 | upscale-burn, upscale-diffusion | Gives each loaded model a stream of its own (`StreamId::allocate`, `executes`), so the tiles the shared engine runs on threads of their own share the model's memory pool instead of keeping one each. Already in the graph through Burn, at the version burn 0.22.1 uses |
