@@ -2267,6 +2267,7 @@ dependencies = [
  "craft-dialogs",
  "craft-draw",
  "craft-font-manager",
+ "craft-gpu",
  "craft-host",
  "craft-i18n",
  "craft-image-codecs",
@@ -2839,6 +2840,18 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=5c5e0d52c387c0a4ae2908a07e476d7584f60362#5c5e0d52c387c0a4ae2908a07e476d7584f60362"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "craft-gpu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=5c5e0d52c387c0a4ae2908a07e476d7584f60362#5c5e0d52c387c0a4ae2908a07e476d7584f60362"
+dependencies = [
+ "egui-wgpu",
+ "log",
+ "pollster 1.0.3",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
