@@ -1434,7 +1434,7 @@ impl ShellApp for RePixelApp {
 
     fn close_requested(&mut self) -> CloseDecision {
         if let Err(e) = self.settings.flush() {
-            eprintln!("repixel: settings were not saved: {e}");
+            log::warn!("settings were not saved: {e}");
         }
         CloseDecision::Close
     }
@@ -1461,7 +1461,7 @@ pub fn run(services: Services, open: Vec<PathBuf>) -> Result<(), String> {
     let tr = Tr::english();
     let (settings, report) = SettingsStore::<Prefs>::open(Location::Auto);
     if report.has_problems() {
-        eprintln!("repixel: the settings file had problems and was partly reset; see the backup next to it");
+        log::warn!("the settings file had problems and was partly reset; see the backup next to it");
     }
     // Window placement lives beside the settings; in memory when settings are (REPIXEL_CONFIG_DIR set and empty).
     let placement = match settings.dir() {

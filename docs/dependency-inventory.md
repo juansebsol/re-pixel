@@ -48,6 +48,7 @@ uses the framework's default faces and has no font pin yet.
 | `serde` (+derive) | MIT OR Apache-2.0 | core, engine | Typed JSON for commands and outcomes |
 | `serde_json` | MIT OR Apache-2.0 | engine, CLI, xtask | Command JSON, `cargo metadata` |
 | `png` 0.18 | MIT OR Apache-2.0 | xtask | Reads the icon's picture and writes the app icon for `cargo xtask icon` (already in the graph through the image codecs) |
+| `log` 0.4 | MIT OR Apache-2.0 | inference, ui-egui, app | The steps of the start and what fails, for the log file craft-platform's logger writes (already in the graph through it) |
 | `thiserror` | MIT OR Apache-2.0 | core, engine, inference | Error types |
 | `clap` (derive) | MIT OR Apache-2.0 | CLI | Arguments |
 | `proptest` (dev) | MIT OR Apache-2.0 | core | Property tests for overflow and validation |

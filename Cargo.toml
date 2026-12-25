@@ -53,6 +53,7 @@ serde_json = "1"
 png = "0.18"
 # eframe, to open the window with RePixel's icon as the Craft apps do: the framework's version, from the fork below.
 eframe = { version = "0.37", default-features = false }
+log = "0.4"
 thiserror = "2"
 proptest = "1"
 tempfile = "3"
@@ -105,3 +106,7 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+# wgpu 30.0.2 with its next fix (gfx-rs/wgpu pull request 10985, the one commit after the release): opening a card
+# through Vulkan crashed inside older Intel drivers on Windows, so RePixel closed before its window (issue 31). A
+# departure from shared rule 10 until a 30.x release has it; see docs/dependency-compatibility.md.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }

@@ -27,10 +27,15 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
     options.viewport = options.viewport.with_icon(window_icon(exe.as_deref()));
     draw_through_direct3d_on_windows(&mut options);
     let title = spec.app_id.clone();
+    log::info!("opening the window");
     eframe::run_native(
         &title,
         options,
         Box::new(move |cc| {
+            if let Some(drawing) = &cc.wgpu_render_state {
+                let card = drawing.adapter.get_info();
+                log::info!("the window draws on {} through {}", card.name, card.backend);
+            }
             let ctx = cc.egui_ctx.clone();
             let system = SystemReader::start(move || ctx.request_repaint());
             let mut install = InstallSpec::new(spec.shell_info, spec.window_system).placement(spec.placement).system(system).app_id(spec.app_id);
@@ -39,7 +44,9 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
             }
             let fonts = UiFonts::new(&I18nScripts);
             embed::install(&cc.egui_ctx, install, &fonts).map_err(|error| format!("the runtime could not be installed: {error}"))?;
-            Ok(Box::new(Driver { app: make(&cc.egui_ctx) }))
+            let app = make(&cc.egui_ctx);
+            log::info!("the window is ready");
+            Ok(Box::new(Driver { app }))
         }),
     )
     .map_err(|e| e.to_string())
@@ -68,7 +75,7 @@ fn window_icon(exe: Option<&Path>) -> IconData {
         return IconData::default();
     }
     eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_else(|e| {
-        eprintln!("repixel: the app icon could not be read ({e}); the window has none");
+        log::warn!("the app icon could not be read ({e}); the window has none");
         IconData::default()
     })
 }

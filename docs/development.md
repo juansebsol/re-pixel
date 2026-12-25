@@ -52,6 +52,14 @@ Settings live in `config.toml` (craft-settings), next to `windows.toml` (window 
 `REPIXEL_CONFIG_DIR=/some/folder` uses another folder; set and empty (`REPIXEL_CONFIG_DIR=`) keeps settings in
 memory only, which is what to use for experiments and automated runs.
 
+## Log file
+
+The desktop app writes `logs/repixel.log` in the settings folder (`%APPDATA%\repixel\logs\` on Windows), through
+craft-platform's logger, and keeps the logs of the two runs before it as `repixel.1.log` and `repixel.2.log`. It has the
+steps of the start, warnings and errors, the graphics libraries' included, and panics. Each step is logged before it is
+taken, so when a graphics driver ends the app the last line names the step. `RUST_LOG` changes what is logged
+(`RUST_LOG=debug`). The file stays on the computer. `repixel-cli` writes none.
+
 ## AI model, devices and tests
 
 - The model is not in the repository. Tests that need it read `models/cache/` (git-ignored): the publisher's

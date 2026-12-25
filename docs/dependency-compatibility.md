@@ -27,6 +27,7 @@ belongs upstream.
 | `craft` (facade) and `craft-xtask` | storytold/craft-libs, branch `next` | `5c5e0d52c387c0a4ae2908a07e476d7584f60362` (2026-11-23) | The revision PhotoCraft pins for the same facade: reviewed by PhotoCraft's CI and in daily use. `next` head (`db144093`, 1 071 commits later) moves several hundred commits a day and has not been through an app's gate. Bump together with PhotoCraft. |
 | egui family (14 packages) | storytold/egui | `f5025284445ea19c35f746d96fc0b75468b3f560` | `craft::egui_fork::REV` at the craft-libs pin; the framework is built and tested with it. |
 | winit | storytold/winit | `a517b3846ee8457d84ee4975110bfda6797c44dc` (0.30.13) | The same in PhotoCraft, craft-libs and craft-ai-integrations. |
+| wgpu (11 packages) | gfx-rs/wgpu, branch `v30` | `b658cd09d1bbf66c65bd7cdcbd74647982ed9930` (30.0.2 and one commit, 2026-12-09) | Release 30.0.2 crashes older Intel drivers on Windows when a card is opened through Vulkan; see the departures below. |
 | `craft-ai-client`, `craft-ai-core`, `craft-ai-native`, `craft-ai-egui` | storytold/craft-ai-integrations, `main` | `a822ad5b4db2c0dcd7a43bb62d6d75251fd3f8b5` (2026-11-20) | `main` head at the time of the audit. The repository has no release and says to pin a commit. |
 | Rust | rust-toolchain.toml | `1.100.0` (`rust-version = 1.95`) | PhotoCraft's toolchain; craft-libs and craft-ai-egui require 1.95. |
 
@@ -47,6 +48,13 @@ so that adding one of them later cannot silently pull a crates.io copy.
   and copying it would add a third copy (PhotoCraft has its own). Only `repixel-faces` uses it, through `Detector`;
   when the detector moves into craft-libs (a move PR there that keeps its tests), `repixel-faces` switches to that
   crate and this entry goes. The pin moves only in its own change.
+- **A Git dependency from outside storytold.** Shared agent rule 10 says Git dependencies come only from storytold.
+  RePixel takes wgpu from gfx-rs/wgpu (MIT OR Apache-2.0), at the one commit after release 30.0.2 on its `v30` branch
+  ([pull request 10985](https://github.com/gfx-rs/wgpu/pull/10985)). wgpu 30.0.0 to 30.0.2 make an empty descriptor
+  pool whenever a card is opened through Vulkan, which Vulkan allows only since 1.3.215. Older Intel drivers on Windows
+  crash on it, and RePixel closed before its window appeared
+  ([issue 31](https://github.com/juansebsol/re-pixel/issues/31)). When a 30.x release has the fix, the `[patch]` line in
+  `Cargo.toml`, the source in `deny.toml` and this entry go.
 
 ## Findings
 

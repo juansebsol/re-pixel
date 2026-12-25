@@ -14,6 +14,7 @@ workspace = true
 repixel-ui-egui = { workspace = true }
 repixel-engine = { workspace = true }
 repixel-inference = { workspace = true }
+log = { workspace = true }
 
 [build-dependencies]
 # The icon and version details inside repixel.exe, on Windows targets only (build.rs; MIT).
