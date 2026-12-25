@@ -2267,6 +2267,7 @@ dependencies = [
  "craft-dialogs",
  "craft-draw",
  "craft-font-manager",
+ "craft-gpu",
  "craft-host",
  "craft-i18n",
  "craft-image-codecs",
@@ -2839,6 +2840,18 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=5c5e0d52c387c0a4ae2908a07e476d7584f60362#5c5e0d52c387c0a4ae2908a07e476d7584f60362"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "craft-gpu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=5c5e0d52c387c0a4ae2908a07e476d7584f60362#5c5e0d52c387c0a4ae2908a07e476d7584f60362"
+dependencies = [
+ "egui-wgpu",
+ "log",
+ "pollster 1.0.3",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7616,8 +7629,7 @@ checksum = "bc0287524726960e07b119cebd01678f852f147742ae0d925e6a520dca956126"
 [[package]]
 name = "naga"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd0dd362bf26c0ffdd143df6da66a25d287e196eff482f117771010b207ad163"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -7642,8 +7654,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14474170feb673cfb18b3565111a9869797cc1d290fb9ec969c53f5e1e231c6d"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
@@ -9655,6 +9666,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 name = "repixel"
 version = "0.5.0"
 dependencies = [
+ "log",
  "repixel-engine",
  "repixel-inference",
  "repixel-ui-egui",
@@ -9744,6 +9756,7 @@ dependencies = [
  "craft-ai-media",
  "craft-ai-native",
  "fs4",
+ "log",
  "repixel-core",
  "repixel-upscale-burn",
  "repixel-upscale-candle",
@@ -9772,6 +9785,7 @@ dependencies = [
  "craft",
  "craft-ai-egui",
  "eframe",
+ "log",
  "raw-window-handle",
  "repixel-core",
  "repixel-engine",
@@ -12612,8 +12626,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146fc3d654250e6207921a66c87534c621bc886c70df83dcf466c1d66813810e"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -12642,8 +12655,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad661da2ee99f208c30090b585284b2ab5b8bf2358ddf2d2215592808ec62f1a"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -12677,8 +12689,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12686,8 +12697,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12695,8 +12705,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12704,8 +12713,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1331b08fa2362c5d454eccc4448e6e4f01eccfea569a00e310adbfc4415f2bdc"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12713,8 +12721,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -12769,8 +12776,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44a62ead68aad7cd40ac9e2cd2b8ec64f32dfbad2765f429b9fb74b8b735869f"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -12779,8 +12785,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f6ee0bd50f5ab79fb8c25e3f33afb27126f034af4ba5909c7a0967058659e6"
+source = "git+https://github.com/gfx-rs/wgpu?rev=b658cd09d1bbf66c65bd7cdcbd74647982ed9930#b658cd09d1bbf66c65bd7cdcbd74647982ed9930"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",

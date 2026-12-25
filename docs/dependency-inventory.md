@@ -32,7 +32,8 @@ the pin, not yet added), **future** (later phases or optional), **unavailable** 
 | `craft-metadata` | craft-libs | MIT OR Apache-2.0 | facade `metadata` | Metadata preservation in exports (Phase 4) | — | **planned** (orientation already comes from the codecs) |
 | `craft-settings`, `craft-keymap`, `craft-menu` | craft-libs | MIT OR Apache-2.0 | facade `settings`, `keymap`, `menu` | Preferences, shortcuts, menu bar (Phase 1–2) | — | **planned** |
 | `craft-mcp-server`, `craft-control`, `craft-ai-agents` | craft-libs / craft-ai-integrations | MIT OR Apache-2.0 | — | `repixel-cli mcp`, launcher agents (Phase 6) | — | **future** |
-| `craft-gpu`, `craft-texture` | craft-libs | MIT OR Apache-2.0 | — | Viewport textures, large-image pyramids (Phase 2/4) | — | **future** (evaluate against `craft-imaging`) |
+| `craft-gpu` (`configure`) | craft-libs | MIT OR Apache-2.0 | facade `gpu-startup` | How the window reaches the graphics card on Windows: Direct3D 12, OpenGL where that cannot draw it, and the shader compiler that is part of Windows | facade (ui-egui) | **in use** |
+| `craft-gpu` (the rest), `craft-texture` | craft-libs | MIT OR Apache-2.0 | — | Viewport textures, large-image pyramids (Phase 2/4) | — | **future** (evaluate against `craft-imaging`) |
 | `craft-update`, `craft-suite-account` | craft-libs | MIT OR Apache-2.0 | — | Updates; never required for local processing | — | **future** |
 | `craft-testkit`, `craft-media-testkit` | craft-libs | MIT OR Apache-2.0 | — | Test fixtures | — | **future** (with `repixel-testkit`) |
 | Shared tiled image inference | — | — | — | Overlapping tiles and reconstruction for image-to-image models | — | **unavailable upstream**; RePixel's `repixel-tiling` is written for extraction |
@@ -49,6 +50,7 @@ others, in file and folder names) draw with the fonts installed on the computer.
 | `serde` (+derive) | MIT OR Apache-2.0 | core, engine | Typed JSON for commands and outcomes |
 | `serde_json` | MIT OR Apache-2.0 | engine, CLI, xtask | Command JSON, `cargo metadata` |
 | `png` 0.18 | MIT OR Apache-2.0 | xtask | Reads the icon's picture and writes the app icon for `cargo xtask icon` (already in the graph through the image codecs) |
+| `log` 0.4 | MIT OR Apache-2.0 | inference, ui-egui, app | The steps of the start and what fails, for the log file craft-platform's logger writes (already in the graph through it) |
 | `thiserror` | MIT OR Apache-2.0 | core, engine, inference | Error types |
 | `clap` (derive) | MIT OR Apache-2.0 | CLI | Arguments |
 | `proptest` (dev) | MIT OR Apache-2.0 | core | Property tests for overflow and validation |

@@ -29,10 +29,15 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
     options.viewport = options.viewport.with_icon(window_icon(exe.as_deref()));
     draw_through_direct3d_on_windows(&mut options);
     let title = spec.app_id.clone();
+    log::info!("opening the window");
     eframe::run_native(
         &title,
         options,
         Box::new(move |cc| {
+            if let Some(drawing) = &cc.wgpu_render_state {
+                let card = drawing.adapter.get_info();
+                log::info!("the window draws on {} through {}", card.name, card.backend);
+            }
             let ctx = cc.egui_ctx.clone();
             let system = SystemReader::start(move || ctx.request_repaint());
             let mut install = InstallSpec::new(spec.shell_info, spec.window_system).placement(spec.placement).system(system).app_id(spec.app_id);
@@ -41,7 +46,9 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
             }
             let fonts = interface_fonts(sys_locale::get_locales());
             embed::install(&cc.egui_ctx, install, &fonts).map_err(|error| format!("the runtime could not be installed: {error}"))?;
-            Ok(Box::new(Driver { app: make(&cc.egui_ctx) }))
+            let app = make(&cc.egui_ctx);
+            log::info!("the window is ready");
+            Ok(Box::new(Driver { app }))
         }),
     )
     .map_err(|e| e.to_string())
@@ -62,19 +69,21 @@ fn interface_fonts(languages: impl IntoIterator<Item = String>) -> UiFonts<'stat
     }
 }
 
-/// On Windows the window draws through Direct3D 12 (OpenGL where a computer has no Direct3D 12 card), not Vulkan, the
-/// API the models compute with. wgpu's Vulkan swapchain on Windows waits at most a second for each frame's image and
-/// takes a longer wait for a broken device, so whenever a model kept the card busy for longer (a Photo tile is about
-/// 2.4 s on an RTX 3070) the window lost its device and closed (2026-12-09); Direct3D 12 skips the late frame instead.
-/// `WGPU_BACKEND` still chooses, as eframe's own setting does.
+/// On Windows the window draws through Direct3D 12, not Vulkan, the API the models compute with. wgpu's Vulkan
+/// swapchain on Windows waits at most a second for each frame's image and takes a longer wait for a broken device, so
+/// whenever a model kept the card busy for longer (a Photo tile is about 2.4 s on an RTX 3070) the window lost its
+/// device and closed (2026-12-09); Direct3D 12 skips the late frame instead.
+///
+/// craft-gpu sets it up as in the other Craft apps: OpenGL only where no card can draw the window through Direct3D 12,
+/// and shaders compiled by the compiler that is part of Windows. wgpu's own choice loads any `dxcompiler.dll` on the
+/// search path, and another program's copy without its `dxil.dll` kept the window from opening (issue 31).
+/// `WGPU_BACKEND` and `WGPU_DX12_COMPILER` still choose.
 fn draw_through_direct3d_on_windows(options: &mut eframe::NativeOptions) {
-    use eframe::egui_wgpu::WgpuSetup;
-    use eframe::wgpu::Backends;
     if !cfg!(target_os = "windows") {
         return;
     }
-    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        setup.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::DX12 | Backends::GL);
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        craft::gpu::configure(setup);
     }
 }
 
@@ -85,7 +94,7 @@ fn window_icon(exe: Option<&Path>) -> IconData {
         return IconData::default();
     }
     eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_else(|e| {
-        eprintln!("repixel: the app icon could not be read ({e}); the window has none");
+        log::warn!("the app icon could not be read ({e}); the window has none");
         IconData::default()
     })
 }
