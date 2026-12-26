@@ -270,6 +270,25 @@ fn the_size_asked_for_is_the_size_made_and_alpha_follows_the_source() {
 }
 
 #[test]
+fn a_wide_picture_at_two_x_from_a_four_x_model_is_made_at_the_size_asked_for() {
+    // The reported shape, narrowed: 17,000 wide at 2x from a 4x model (General, Art) asks for 34,000, within the
+    // limits, from a 68,000-wide intermediate, over them. This used to run every tile and then fail with "an image
+    // edge may be at most 65535 pixels (got 68000 x 400)".
+    let fake = Fake::new(1, 4, 64);
+    let (w, h) = (17_000, 100);
+    let px = rgba(w, h, |_, _| 255);
+    let out = run(&fake, w, h, &px, ScaleRequest::Factor { factor: 2.0 }).unwrap();
+    assert_eq!(out.dimensions, Dimensions::new(34_000, 200).unwrap());
+    assert_eq!(out.rgba.len(), 34_000 * 200 * 4);
+    assert_eq!(out.passes, 1);
+    assert_eq!(out.plan.model_output, (68_000, 400));
+    // The workload count agrees with the run it counts.
+    let picture = Picture { dimensions: Dimensions::new(w, h).unwrap(), rgba: &px };
+    let work = workload(&fake, picture.dimensions, ScaleRequest::Factor { factor: 2.0 }, SourceDetail::Full).unwrap();
+    assert_eq!((work.passes, work.tiles), (out.passes, out.tiles));
+}
+
+#[test]
 fn cancelling_stops_before_the_next_tile() {
     let fake = Fake::new(2, 4, 20);
     let (w, h) = (70, 45);

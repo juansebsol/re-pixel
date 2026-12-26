@@ -109,8 +109,12 @@ pub struct ScalePlan {
     pub source: Dimensions,
     /// The model's native factor.
     pub native: NativeScale,
-    /// What the model makes: the source times the native factor.
-    pub model_output: Dimensions,
+    /// What the model makes from the source at its native factor, as `(width, height)`. An intermediate size, never
+    /// written out, so the [`Dimensions`] limits for a source or a result do not apply to it: a 24,000-pixel-wide
+    /// picture asked for at 2x from a 4x model has a 96,000-pixel model output and a 48,000-pixel target, and only
+    /// the target must fit. The pipeline shrinks a pass's input rather than materialise an intermediate this large
+    /// (see `repixel-enhancement`'s pass planning).
+    pub model_output: (u32, u32),
     /// The size written out.
     pub target: Dimensions,
     /// How `model_output` becomes `target`.
@@ -119,10 +123,12 @@ pub struct ScalePlan {
 
 impl ScalePlan {
     /// Resolves `request` for `source` and a model of factor `native`. Errors when the request is malformed or
-    /// any size breaks the [`Dimensions`] limits; never panics.
+    /// the target breaks the [`Dimensions`] limits; the intermediate model output is not held to them (see
+    /// [`ScalePlan::model_output`]). Never panics.
     pub fn new(source: Dimensions, request: ScaleRequest, native: NativeScale) -> Result<Self, CoreError> {
         let target = target_for(source, request)?;
-        let model_output = source.scaled_by(native.get())?;
+        // The source obeys the limits and the native factor is at most 4, so neither edge overflows a u32.
+        let model_output = (source.width() * native.get(), source.height() * native.get());
         let resample = resample_between(model_output, target);
         Ok(ScalePlan { source, native, model_output, target, resample })
     }
@@ -139,12 +145,12 @@ impl ScalePlan {
 
     /// The conventional factor on the width after the model (target / model output). 1 when none.
     pub fn resample_factor_x(&self) -> f64 {
-        f64::from(self.target.width()) / f64::from(self.model_output.width())
+        f64::from(self.target.width()) / f64::from(self.model_output.0)
     }
 
     /// The conventional factor on the height after the model (target / model output). 1 when none.
     pub fn resample_factor_y(&self) -> f64 {
-        f64::from(self.target.height()) / f64::from(self.model_output.height())
+        f64::from(self.target.height()) / f64::from(self.model_output.1)
     }
 }
 
@@ -187,9 +193,9 @@ fn proportional(value: u32, num: u32, den: u32) -> u64 {
     ((u64::from(value) * u64::from(num) + den / 2) / den).max(1)
 }
 
-fn resample_between(model_output: Dimensions, target: Dimensions) -> Resample {
+fn resample_between(model_output: (u32, u32), target: Dimensions) -> Resample {
     use std::cmp::Ordering::{Equal, Greater, Less};
-    match (target.width().cmp(&model_output.width()), target.height().cmp(&model_output.height())) {
+    match (target.width().cmp(&model_output.0), target.height().cmp(&model_output.1)) {
         (Equal, Equal) => Resample::None,
         (Less | Equal, Less | Equal) => Resample::Down,
         (Greater | Equal, Greater | Equal) => Resample::Up,
@@ -209,7 +215,7 @@ mod tests {
     #[test]
     fn native_scale_matches_request() {
         let plan = ScalePlan::new(d(640, 480), ScaleRequest::Factor { factor: 4.0 }, NativeScale::X4).unwrap();
-        assert_eq!(plan.model_output, d(2560, 1920));
+        assert_eq!(plan.model_output, (2560, 1920));
         assert_eq!(plan.target, d(2560, 1920));
         assert_eq!(plan.resample, Resample::None);
     }
@@ -218,6 +224,17 @@ mod tests {
     fn two_x_from_a_four_x_model_is_a_reduction() {
         let plan = ScalePlan::new(d(640, 480), ScaleRequest::Factor { factor: 2.0 }, NativeScale::X4).unwrap();
         assert_eq!(plan.target, d(1280, 960));
+        assert_eq!(plan.resample, Resample::Down);
+        assert!((plan.resample_factor_x() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_target_within_the_limits_is_not_refused_for_its_model_output() {
+        // 24,000 x 5,398 at 2x from a 4x model (the General and Art models): the target fits, the intermediate
+        // 96,000 x 21,592 does not, and the plan must still resolve.
+        let plan = ScalePlan::new(d(24_000, 5_398), ScaleRequest::Factor { factor: 2.0 }, NativeScale::X4).unwrap();
+        assert_eq!(plan.target, d(48_000, 10_796));
+        assert_eq!(plan.model_output, (96_000, 21_592));
         assert_eq!(plan.resample, Resample::Down);
         assert!((plan.resample_factor_x() - 0.5).abs() < 1e-12);
     }
