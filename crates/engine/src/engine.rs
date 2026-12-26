@@ -1048,9 +1048,12 @@ impl Engine {
         let Some(result) = self.results.get(&image.id).cloned() else {
             return Err(if image.result.is_some() { EngineError::Released(image.id) } else { EngineError::NoResult(image.id) });
         };
-        let folder = match folder {
-            Some(folder) => folder,
-            None => image.path.parent().map(Path::to_path_buf).ok_or(EngineError::NotReady("the source has no folder to export beside".to_owned()))?,
+        let folder = match (folder, image.path.parent()) {
+            (Some(folder), _) => folder,
+            // A bare file name's parent is the empty path: the picture is in the current folder.
+            (None, Some(beside)) if beside.as_os_str().is_empty() => PathBuf::from("."),
+            (None, Some(beside)) => beside.to_path_buf(),
+            (None, None) => return Err(EngineError::NotReady("the source has no folder to export beside".to_owned())),
         };
         let from = image.result.as_ref().map(|r| r.job);
         let task = Task::Export { image: result, spec, source: image.path.clone(), folder };
@@ -1847,6 +1850,30 @@ mod tests {
         }
         assert_ne!(names[0], names[1], "a second export takes a new name");
         assert!(names.iter().all(|n| dir.path().join(n).is_file() && !n.contains(&*dir.path().to_string_lossy())));
+    }
+
+    #[test]
+    fn a_picture_opened_by_its_bare_name_exports_beside_itself() {
+        const IN_ITS_FOLDER: &str = "REPIXEL_TEST_IN_ITS_FOLDER";
+        // The current folder is the whole process's, so this test runs itself again inside the picture's folder.
+        if std::env::var_os(IN_ITS_FOLDER).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            real_png(dir.path(), "a", 8, 6);
+            let again = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine::tests::a_picture_opened_by_its_bare_name_exports_beside_itself"])
+                .current_dir(dir.path())
+                .env(IN_ITS_FOLDER, "1")
+                .output()
+                .unwrap();
+            assert!(dir.path().join("a-t-repixel.png").is_file(), "{}", String::from_utf8_lossy(&again.stdout));
+            return;
+        }
+        let mut e = Engine::new(Services::standard(None).with_upscaler(Nearest::new(4)));
+        e.execute(Command::FileOpen { paths: vec!["a-t.png".into()] }).unwrap();
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
+        let job = started(e.execute(Command::ExportRun { id: None, spec: ExportSpec::default(), folder: None }));
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
     }
 
     #[test]

@@ -73,7 +73,7 @@ enum Cmd {
         #[arg(long, default_value_t = 92)]
         quality: u8,
         /// Added to each source's name.
-        #[arg(long, default_value = "-repixel")]
+        #[arg(long, default_value = "-repixel", allow_hyphen_values = true)]
         suffix: String,
         /// Give each result its original's modified date, and its created date on Windows and macOS, instead of the
         /// date it is written.
