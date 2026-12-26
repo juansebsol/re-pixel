@@ -18,7 +18,7 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
 | [4](#4-a-flatpak-for-linux) | A Flatpak for Linux | Linux | 2026-12-11 | Planned |
 | [5](#5-choose-where-models-are-installed) | Choose where models are installed | Models | by many people | Shipped in 0.4.0 |
 | [6](#6-remove-dust-and-scratches-from-film-scans) | Remove dust and scratches from film scans | Restoration | 2026-12-12, [GitHub #13](https://github.com/juansebsol/re-pixel/issues/13) | Shipped in 0.5.0 |
-| [7](#7-keep-the-original-files-date) | Keep the original file's date | Export | 2026-12-14, [GitHub #19](https://github.com/juansebsol/re-pixel/issues/19) | In progress |
+| [7](#7-keep-the-original-files-date) | Keep the original file's date | Export | 2026-12-14, [GitHub #19](https://github.com/juansebsol/re-pixel/issues/19) | Shipped in 0.6.0 |
 | [8](#8-cuda-on-nvidia-graphics-cards) | CUDA on NVIDIA graphics cards | Graphics cards | 2026-12-13, [GitHub #16](https://github.com/juansebsol/re-pixel/issues/16) | New |
 | [9](#9-save-settings-as-named-presets) | Save settings as named presets | Settings | 2026-12-20 | New |
 | [10](#10-an-appimage-for-linux) | An AppImage for Linux | Linux | 2026-12-18, [GitHub #29](https://github.com/juansebsol/re-pixel/issues/29) | New |
@@ -137,7 +137,7 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
 - **Code:** `crates/image-io/src/dates.rs`, `crates/image-io/src/photo_info.rs`, `write_export` in
   `crates/image-io/src/export.rs`, `ExportSpec` in `crates/core/src/export.rs`, and the export window in
   `crates/ui-egui/src/panels.rs`.
-- **Status:** Built on the branch `keep-file-date`, not released yet.
+- **Status:** Shipped in 0.6.0.
 
 ## 8. CUDA on NVIDIA graphics cards
 

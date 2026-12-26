@@ -13,7 +13,9 @@ In the window, Photo, General with Faces and Fine detail have run
 ([2026-12-09](progress/2026-12-09-windows-card-memory-and-window.md),
 [2026-12-09](progress/2026-12-09-windows-every-model.md), [2026-12-09](progress/2026-12-09-fine-detail-on-pcs.md)).
 Removing dust and scratches has run on the same PC (reported 2026-12-22); its speed and memory there were not measured.
-Colorize uses the same model with the same work as one of its tiles; it has not run on a PC yet.
+Colorize uses the same model with the same work as one of its tiles. There it took 180–219 s for a 1067 × 1600 picture,
+loading included, with at most 3.7 GB of the card's memory for RePixel and 5.0 GB in use on the whole card (2026-12-25).
+A large scan has many tiles, so removing its dust can take hours on such a card; that is worked out, not measured.
 Fine detail is offered on Windows PCs with a graphics card with at least 4 GB of its own memory and at least 16 GB of
 memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-detail-on-a-4-gb-card-2026-12-11)). On
 Linux (a preview since 0.3.0) the window has run from source on one desktop, KDE on Wayland

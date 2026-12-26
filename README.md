@@ -121,6 +121,7 @@ what is missing.
 | Apple M5 Pro | Colorize | About 18 s a picture of any size, about a minute for the first |
 | Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Fine detail | About 45 s per 1024-px tile, 80 s for the first. Same speed with available VRAM limited to that of a 4 GB card; not yet tested on a 4 GB card |
 | Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Remove dust and scratches | Runs; not timed yet |
+| Windows 10, NVIDIA RTX 3070 (8 GB of VRAM) | Colorize | 1067 × 1600 in 3 to 3.6 minutes, loading the model included |
 | Linux, KDE on Wayland | The app | Runs; models not measured yet |
 | Linux, AMD Radeon RX 7900 XT (community test) | Fine detail | 410 × 531 → 1640 × 2124 (4×) in 429 s |
 
