@@ -2,10 +2,12 @@
 //! derived from the source that can never be the source itself.
 
 use crate::color;
+use crate::dates;
 use crate::error::ExportError;
 use crate::import::DisplayImage;
+use crate::photo_info;
 use craft::image_codecs::{self as codecs, ChannelLayout, EncodeOptions, Format, Image};
-use repixel_core::{ExportFormat, ExportSpec};
+use repixel_core::{ExportFormat, ExportSpec, PhotoInfo};
 use std::path::{Path, PathBuf};
 
 /// How many numbered names (`photo-repixel-2.png` …) an export tries before giving up.
@@ -18,7 +20,7 @@ pub struct ExportedFile {
     pub path: PathBuf,
     /// Its size in bytes.
     pub bytes: u64,
-    /// What the format could not keep (alpha in a JPEG, …), in words.
+    /// What could not be kept (alpha in a JPEG, the original's file dates, damaged EXIF, …), in words.
     pub warnings: Vec<String>,
 }
 
@@ -35,7 +37,8 @@ pub fn export_name(source: &Path, dir: &Path, suffix: &str, format: ExportFormat
 }
 
 /// Encodes `image` per `spec` and writes it into `dir` under the first free name for `source`. Never replaces
-/// an existing file (exclusive create) and never writes to `source`. On failure nothing is left behind.
+/// an existing file (exclusive create) and never writes to `source`. On failure nothing is left behind. File dates
+/// and EXIF that `spec` asks for and cannot be kept are a warning, not a failure.
 pub fn write_export(image: &DisplayImage, spec: &ExportSpec, source: &Path, dir: &Path) -> Result<ExportedFile, ExportError> {
     if !dir.is_dir() {
         return Err(ExportError::NotAFolder);
@@ -48,16 +51,21 @@ pub fn write_export(image: &DisplayImage, spec: &ExportSpec, source: &Path, dir:
         Image::from_u8(w, h, ChannelLayout::Rgb, image.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect())
     }
     .map_err(|e| ExportError::Encode(e.to_string()))?;
-    let pixels = pixels.with_icc(Some(color::srgb_icc()));
+    let mut pixels = pixels.with_icc(Some(color::srgb_icc()));
+    let mut not_kept = None;
+    if spec.photo_info != PhotoInfo::None {
+        (pixels.meta.exif, not_kept) = photo_info::photo_info(source, image.dimensions, spec.photo_info == PhotoInfo::WithLocation);
+    }
     let (format, options) = match spec.format {
         ExportFormat::Png => (Format::Png, EncodeOptions::default()),
         ExportFormat::Jpeg { quality } => (Format::Jpeg, EncodeOptions { jpeg_quality: quality.get(), ..EncodeOptions::default() }),
     };
     // What the format cannot keep, in the codec's words. Lossy compression is what choosing JPEG means, not news.
-    let warnings = codecs::fidelity_warnings(&pixels, format)
+    let mut warnings: Vec<String> = codecs::fidelity_warnings(&pixels, format)
         .iter()
         .filter(|w| !matches!(w, codecs::FidelityWarning::LossyCompression))
         .map(ToString::to_string)
+        .chain(not_kept)
         .collect();
     let bytes = codecs::encode(&pixels, format, &options).map_err(|e| ExportError::Encode(e.to_string()))?;
     let source_canon = source.canonicalize().ok();
@@ -67,7 +75,13 @@ pub fn write_export(image: &DisplayImage, spec: &ExportSpec, source: &Path, dir:
             continue;
         }
         match craft::atomic::write_new(&path, &bytes) {
-            Ok(()) => return Ok(ExportedFile { path, bytes: bytes.len() as u64, warnings }),
+            Ok(()) => {
+                // On the finished file: on a disk without hard links the write ends in a copy, which has its own dates.
+                if spec.keep_file_date {
+                    warnings.extend(dates::keep_file_dates(source, &path));
+                }
+                return Ok(ExportedFile { path, bytes: bytes.len() as u64, warnings });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(ExportError::Write(e.kind().to_string())),
         }

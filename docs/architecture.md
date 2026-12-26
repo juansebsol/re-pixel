@@ -81,7 +81,9 @@ their images.
    job, enlarge it with the upscaler when the result shows it much larger, and put it back with a soft edge
    ([model-support.md](model-support.md#faces)).
 6. **Export** (L1): encode (RGB when opaque), embed the sRGB profile, write atomically next to — never over — the
-   source, on the worker. Memory budgets for very large results are still to come (Phase 4).
+   source, on the worker. When asked, the photo's EXIF goes in as a new block with the tags listed in
+   `photo_info.rs`, and the file gets the original's dates. Memory budgets for very large results are still to come
+   (Phase 4).
 
 ## AI execution flow
 
@@ -119,8 +121,9 @@ size, model, faces, status and a remove button per row). Enhance sits in the vie
 settings column at the end edge (hidden while no image is open, as the image list is) holds the framework `Navigator` over the selected image and a `Panel` whose body
 scrolls (the image's size and output size, then `Section`s for the model, size, adjustments, faces and the image's
 facts) with Export pinned in its footer; Export opens a framework `Dialog` with the export choices (format and
-quality, name suffix, folder). The Window menu shows or hides the settings column and the image list; the image list's height is kept in the
-settings (`interface.queueHeight`) and more images scroll in it.
+quality, name suffix, folder, and what to keep of the original: file dates, photo information, place). The Window menu
+shows or hides the settings column and the image list; the image list's height is kept in the settings
+(`interface.queueHeight`) and more images scroll in it.
 
 Menus (`crates/ui-egui/src/menus.rs`) are one craft-menu model laid out per platform: the system menu bar on macOS,
 the framework's in-window bar elsewhere. Every item, button and key runs a registered command

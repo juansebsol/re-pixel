@@ -36,7 +36,7 @@ pub use dimensions::{Dimensions, MAX_EDGE, MAX_PIXELS};
 pub use download::{DownloadProblem, DownloadReason, WantedFile};
 pub use dust::DustRemoval;
 pub use error::CoreError;
-pub use export::{ExportFormat, ExportSpec, JpegQuality};
+pub use export::{ExportFormat, ExportSpec, JpegQuality, PhotoInfo};
 pub use faces::FaceRestore;
 pub use ids::{ImageId, JobId};
 pub use job::JobState;

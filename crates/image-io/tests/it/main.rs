@@ -3,10 +3,14 @@
 
 use craft::cms::Builtin;
 use craft::image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+use craft::metadata::{Metadata, embedded, read_exif};
+use craft::tiff::{IfdBuilder, TiffWriter, Value, tags};
 use proptest::prelude::*;
-use repixel_core::{Dimensions, ExportFormat, ExportSpec, JpegQuality, Region};
+use repixel_core::{Dimensions, ExportFormat, ExportSpec, JpegQuality, PhotoInfo, Region};
 use repixel_image_io::{ColorHandling, DisplayImage, ExportError, ImportError, ImportLimits, SourceFormat, load_display, probe, write_export};
+use std::fs::{File, FileTimes};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn rgba_image(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Image {
     let mut data = Vec::new();
@@ -218,7 +222,7 @@ fn an_export_cannot_land_on_its_source() {
     let dir = tempfile::tempdir().unwrap();
     // The source is already named like the first candidate an empty suffix gives.
     let source = write(dir.path(), "beach-repixel.png", b"original bytes");
-    let spec = ExportSpec { format: ExportFormat::Png, suffix: String::new() };
+    let spec = ExportSpec { suffix: String::new(), ..ExportSpec::default() };
     let out = write_export(&display(2, 2, 255), &spec, &source, dir.path()).unwrap();
     assert_ne!(out.path, source);
     assert_eq!(std::fs::read(&source).unwrap(), b"original bytes");
@@ -228,7 +232,7 @@ fn an_export_cannot_land_on_its_source() {
 fn jpeg_exports_report_dropped_alpha() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("a.png");
-    let spec = ExportSpec { format: ExportFormat::Jpeg { quality: JpegQuality::DEFAULT }, suffix: "-x".into() };
+    let spec = ExportSpec { format: ExportFormat::Jpeg { quality: JpegQuality::DEFAULT }, suffix: "-x".into(), ..ExportSpec::default() };
     let out = write_export(&display(8, 8, 128), &spec, &source, dir.path()).unwrap();
     assert!(!out.warnings.is_empty(), "alpha cannot be kept in a JPEG");
     assert_eq!(probe(&out.path, &limits()).unwrap().format, SourceFormat::Jpeg);
@@ -239,6 +243,104 @@ fn exports_into_a_missing_folder_fail_before_encoding() {
     let dir = tempfile::tempdir().unwrap();
     let r = write_export(&display(1, 1, 255), &ExportSpec::default(), &dir.path().join("a.png"), &dir.path().join("nope"));
     assert!(matches!(r, Err(ExportError::NotAFolder)));
+}
+
+/// `path`'s modified date, and its created date where a program can set one.
+fn file_dates(path: &Path) -> (SystemTime, Option<SystemTime>) {
+    let of = std::fs::metadata(path).unwrap();
+    (of.modified().unwrap(), cfg!(any(windows, target_os = "macos")).then(|| of.created().unwrap()))
+}
+
+#[test]
+fn an_export_has_its_originals_file_dates_only_when_asked() {
+    #[cfg(target_os = "macos")]
+    use std::os::macos::fs::FileTimesExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+    let dir = tempfile::tempdir().unwrap();
+    let source = write(dir.path(), "beach.png", b"original bytes");
+    // A picture copied to this disk some time after it was last changed: its created date is the later one.
+    let taken = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let original = File::options().write(true).open(&source).unwrap();
+    original.set_times(FileTimes::new().set_modified(taken)).unwrap();
+    #[cfg(any(windows, target_os = "macos"))]
+    original.set_times(FileTimes::new().set_created(taken + Duration::from_secs(90_000))).unwrap();
+    drop(original);
+    let dates = file_dates(&source);
+
+    let kept = write_export(&display(4, 2, 255), &ExportSpec { keep_file_date: true, ..ExportSpec::default() }, &source, dir.path()).unwrap();
+    assert_eq!(file_dates(&kept.path), dates);
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    let plain = write_export(&display(4, 2, 255), &ExportSpec::default(), &source, dir.path()).unwrap();
+    assert_ne!(file_dates(&plain.path).0, dates.0);
+    assert_eq!(file_dates(&source), dates, "the original keeps its own");
+}
+
+#[test]
+fn an_export_whose_original_is_gone_is_written_and_says_its_dates_were_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("beach.png");
+    let out = write_export(&display(4, 2, 255), &ExportSpec { keep_file_date: true, ..ExportSpec::default() }, &gone, dir.path()).unwrap();
+    assert!(out.path.is_file());
+    assert!(!out.warnings.is_empty());
+}
+
+/// The information in the picture file at `path`, when it has any.
+fn photo_info(path: &Path) -> Option<Metadata> {
+    embedded(&std::fs::read(path).unwrap()).exif.map(|exif| read_exif(&exif))
+}
+
+#[test]
+fn an_export_has_its_photos_information_only_when_asked_and_the_place_only_when_asked_too() {
+    let text = |t: &str| Value::Ascii(t.to_owned());
+    let mut picture = IfdBuilder::new().with(tags::MAKE, text("TestCam"));
+    picture.set_child(tags::EXIF_IFD, IfdBuilder::new().with(tags::DATE_TIME_ORIGINAL, text("2019:07:08 09:10:11")));
+    let gps = IfdBuilder::new()
+        .with(tags::GPS_LATITUDE_REF, text("N"))
+        .with(tags::GPS_LATITUDE, Value::Rational(vec![(40, 1), (30, 1), (0, 1)]))
+        .with(tags::GPS_LONGITUDE_REF, text("W"))
+        .with(tags::GPS_LONGITUDE, Value::Rational(vec![(3, 1), (42, 1), (0, 1)]));
+    picture.set_child(tags::GPS_IFD, gps);
+    let mut photo = rgb_image(4, 2, |x, y| [x as u8 * 40, y as u8 * 80, 7]);
+    photo.meta.exif = Some(TiffWriter::default().write(&[picture]).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, format) in [("a.jpg", Format::Jpeg), ("b.png", Format::Png), ("c.webp", Format::WebP), ("d.tif", Format::Tiff)] {
+        let source = write(dir.path(), name, &encode(&photo, format, &EncodeOptions::default()).unwrap());
+        assert!(photo_info(&source).is_some_and(|i| i.gps.is_some()), "{name} holds the place");
+        for format in [ExportFormat::Png, ExportFormat::Jpeg { quality: JpegQuality::DEFAULT }] {
+            let export = |photo_info: PhotoInfo| {
+                let out = write_export(&display(16, 8, 255), &ExportSpec { format, photo_info, ..ExportSpec::default() }, &source, dir.path()).unwrap();
+                assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+                assert_eq!(load_display(&out.path, &limits()).unwrap().dimensions, Dimensions::new(16, 8).unwrap());
+                out.path
+            };
+            assert!(photo_info(&export(PhotoInfo::None)).is_none(), "{name}");
+            let kept = photo_info(&export(PhotoInfo::WithoutLocation)).unwrap();
+            assert_eq!(kept.make.as_deref(), Some("TestCam"), "{name}");
+            assert_eq!(kept.capture_time.map(|t| t.to_exif()).as_deref(), Some("2019:07:08 09:10:11"), "{name}");
+            assert!(kept.gps.is_none(), "{name}");
+            assert!(photo_info(&export(PhotoInfo::WithLocation)).unwrap().gps.is_some(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_export_is_written_and_says_so_when_the_photos_information_is_damaged_or_the_original_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = ExportSpec { photo_info: PhotoInfo::WithLocation, ..ExportSpec::default() };
+    let mut photo = rgb_image(4, 2, |_, _| [9, 9, 9]);
+    photo.meta.exif = Some(b"II\x2a\0\xff\xff\0\0 no directory there".to_vec());
+    let damaged = write(dir.path(), "a.png", &encode(&photo, Format::Png, &EncodeOptions::default()).unwrap());
+    for source in [damaged, dir.path().join("gone.jpg")] {
+        let out = write_export(&display(4, 2, 255), &spec, &source, dir.path()).unwrap();
+        assert!(!out.warnings.is_empty(), "{}", source.display());
+        assert!(photo_info(&out.path).is_none());
+    }
+    // A picture that never had any loses nothing, so there is nothing to say.
+    photo.meta.exif = None;
+    let plain = write(dir.path(), "b.png", &encode(&photo, Format::Png, &EncodeOptions::default()).unwrap());
+    assert!(write_export(&display(4, 2, 255), &spec, &plain, dir.path()).unwrap().warnings.is_empty());
 }
 
 #[test]

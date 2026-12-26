@@ -42,8 +42,8 @@ compressed for this example (`samples/sample-compressed.jpg`). These screenshots
 - **Colorize:** natural colors for black and white photos, keeping their own light and detail. The colors are a guess, not
   the original ones.
 - **Any output size:** a scale factor, or an exact width or height.
-- **Batch processing:** queue many images, enhance them all, and export as PNG or JPEG. Originals are never
-  overwritten.
+- **Batch processing:** queue many images, enhance them all, and export as PNG or JPEG. Exports can keep the
+  original files' dates and the photos' own information (EXIF). Originals are never overwritten.
 - **Compare:** Original, Enhanced, Split and Side by Side views, with zoom and pan.
 - **Crop, rotate, flip and straighten** before enlarging.
 - **Large images:** processed in seamless tiles in the background, with progress and Stop.

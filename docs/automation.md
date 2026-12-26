@@ -14,6 +14,8 @@ repixel-cli --json run '{"command":"enhance.set_scale","args":{"request":{"kind"
 repixel-cli models install realesr-general-x4v3.pth   # make a weights file the upscale model
 repixel-cli upscale photo.jpg                          # 4×, written as photo-repixel.png beside it
 repixel-cli upscale --width 6000 --format jpeg --quality 90 --out ./big *.png
+repixel-cli upscale --keep-file-date photo.jpg         # the result gets the original's file dates, not today's
+repixel-cli upscale --keep-photo-info photo.jpg        # the result keeps the photo's EXIF, without the place (--keep-location adds it)
 repixel-cli upscale --model web-photo --detail auto photo.jpg   # the web-photo model, at the picture's real detail
 repixel-cli models install 4xNomosWebPhoto_RealPLKSR.safetensors  # install the web-photo model (needs a graphics card)
 repixel-cli models download general                   # download the General model from its publisher and install it
@@ -127,7 +129,13 @@ Engine commands for enhancement:
 - `enhance.run_all` (every image without a result, or all with `"again": true`; `save` as above);
 - `job.cancel`, `job.cancel_all`, `job.list` (a running enhancement whose tiles' time is known, measured in the
   session or typical for `fine_detail`, carries `seconds_left`);
-- `export.run` (`id`, `spec` and `folder` optional; refused with a reason when the result was released);
+- `export.run` (`id`, `spec` and `folder` optional; refused with a reason when the result was released). A `spec` is
+  `{"format":{"format":"png"},"suffix":"-repixel","keep_file_date":false,"photo_info":"none"}` here and wherever a
+  result is saved; `format` and `suffix` go together, and the other two may be left out. With `keep_file_date` the file
+  gets the original's modified date, and its created date on Windows and macOS (Linux lets no program set one).
+  `photo_info` is `none`, `without_location` (the EXIF: when it was taken, camera, lens, exposure, description, author
+  and copyright) or `with_location` (the GPS position too). What cannot be kept does not fail the export: the finished
+  job says so in its `warnings`;
 - `models.install` (a `.pth` is the General model, a RealPLKSR `.safetensors` the web-photo model, the published
   `GFPGANv1.4.pth` with `face_detection_yunet_2023mar.onnx` beside it the face model; the result says which), and
   `models.status`, which reports each model (`upscale`, `web_photo`, `faces`) and where it runs

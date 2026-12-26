@@ -25,7 +25,7 @@ use craft::ui::contract::{
     ShowContainer as _, SideLabel, Sizing, SweepApply, SweepStep, ToggleColumn, ToggleEdit,
 };
 use craft::ui::dialog::Dialog;
-use craft::ui::display::{Divider, Progress, Shade, Spinner, Text};
+use craft::ui::display::{Divider, Elide, Progress, Shade, Spinner, Text};
 use craft::ui::form::{Field, SliderField};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
@@ -192,7 +192,7 @@ pub(crate) fn status(ui: &mut Ui, app: &mut RePixelApp) {
                 let _ = Text::new(error.clone()).show(ui);
             } else if let Some(notice) = &notice {
                 Divider::vertical().show(ui);
-                let _ = Text::new(notice.clone()).shade(Shade::Muted).show(ui);
+                let _ = Text::new(notice.clone()).shade(Shade::Muted).elide(Elide::End).show(ui);
             }
         });
     app.status_item = item;
@@ -839,8 +839,9 @@ fn checks_command(rows: &[QueueRow], lead: Option<ImageId>, select_all: Option<b
     (!ids.is_empty()).then_some(Command::ImageSelectMany { ids, lead })
 }
 
-/// The export window, opened by Export: the format (and the JPEG quality), the name suffix and the folder for the
-/// selected images' results, then Export or Cancel. The choices are saved only when the person exports.
+/// The export window, opened by Export: the format (and the JPEG quality), the name suffix, the folder and what to keep
+/// of the originals (file dates, the photo's information, its place) for the selected images' results, then Export or
+/// Cancel. The choices are saved only when the person exports.
 pub(crate) fn export_window(ui: &mut Ui, app: &mut RePixelApp) {
     let Some(mut window) = app.export_window.take() else { return };
     let tr = app.tr().clone();
@@ -895,6 +896,14 @@ pub(crate) fn export_window(ui: &mut Ui, app: &mut RePixelApp) {
                 prefs.folder.clear();
             }
         });
+        let keep = |ui: &mut Ui, (label, help): (&str, &str), on: &mut bool| {
+            let _ = Checkbox::new(Bind::bound(on)).label(tr.t(label)).tooltip(tr.t(help)).show(ui);
+        };
+        keep(ui, crate::settings::KEEP_FILE_DATE, &mut prefs.keep_file_date);
+        keep(ui, crate::settings::KEEP_PHOTO_INFO, &mut prefs.keep_photo_info);
+        if prefs.keep_photo_info {
+            keep(ui, crate::settings::KEEP_LOCATION, &mut prefs.keep_location);
+        }
     });
     if out.picked == Some(0) && can_export {
         app.export_with(window.prefs);
@@ -907,6 +916,11 @@ pub(crate) fn export_window(ui: &mut Ui, app: &mut RePixelApp) {
             app.run_command(&EnhanceCommands::ChooseExportFolder.into());
         }
     }
+}
+
+/// What a finished export could not keep, as the panel and the status bar say it.
+pub(crate) fn export_note(tr: &crate::tr::Tr, warning: &str) -> String {
+    format!("{} {}", tr.t("Note:"), tr.t(warning))
 }
 
 /// `one` for a count of one, otherwise `many` with the count in place of `{}`: "Export 1 image", "Export 3 images".
@@ -964,7 +978,8 @@ struct QueueRow {
     status: String,
 }
 
-/// Where an image stands, in words: waiting, the tile count while enhancing, saving, done, saved, or failed.
+/// Where an image stands, in words: waiting, the tile count while enhancing, saving, done, saved (with a note when
+/// something was not kept), or failed.
 fn row_status(tr: &crate::tr::Tr, image: &ImageEntry, jobs: &[JobEntry], undecodable: bool) -> String {
     let mine: Vec<&JobEntry> = jobs.iter().filter(|j| j.image == Some(image.id)).collect();
     if let Some(job) = mine.iter().rev().find(|j| !j.state.is_final()) {
@@ -986,7 +1001,11 @@ fn row_status(tr: &crate::tr::Tr, image: &ImageEntry, jobs: &[JobEntry], undecod
     if let Some(JobEntry { state: JobState::Failed { .. }, .. }) = last(JobKind::Export).copied() {
         return tr.t("Not saved");
     }
-    if result.saved_as.is_some() { tr.t("Saved") } else { tr.t("Done") }
+    if result.saved_as.is_none() {
+        return tr.t("Done");
+    }
+    // What was not kept is said at the panel's foot, once the image is selected.
+    if last(JobKind::Export).is_some_and(|job| !job.warnings.is_empty()) { tr.t("Saved, with a note") } else { tr.t("Saved") }
 }
 
 struct Order<'a>(&'a [QueueRow]);
@@ -1796,8 +1815,11 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                     }
                 }
                 match &last_export {
-                    Some(JobEntry { state: JobState::Finished, output: Some(name), .. }) => {
+                    Some(JobEntry { state: JobState::Finished, output: Some(name), warnings, .. }) => {
                         let _ = Text::new(format!("{} {name}", tr.t("Saved as"))).shade(Shade::Muted).show(ui);
+                        for warning in warnings {
+                            let _ = Text::new(export_note(&tr, warning)).show(ui);
+                        }
                     }
                     Some(JobEntry { state: JobState::Failed { message }, .. }) => {
                         let _ = Text::new(format!("{} {message}", tr.t("Export failed:"))).show(ui);

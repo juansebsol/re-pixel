@@ -545,7 +545,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         summary: "Write an image's enhanced result to a new file beside the source (or into a folder); never replaces a file",
         kind: CommandKind::Change,
         args: Some(
-            r#"{"id": <image id>, "spec": {"format": {"format": "png"} | {"format": "jpeg", "quality": 92}, "suffix": "-repixel"}, "folder": "<folder>"} (all optional)"#,
+            r#"{"id": <image id>, "spec": {"format": {"format": "png"} | {"format": "jpeg", "quality": 92}, "suffix": "-repixel", "keep_file_date": false, "photo_info": "none" | "without_location" | "with_location"}, "folder": "<folder>"} (all optional)"#,
         ),
         needs_selection: false,
     },
@@ -1028,7 +1028,9 @@ mod tests {
         assert_eq!(Command::from_json(r#"{"command":"enhance.run"}"#).unwrap(), Command::EnhanceRun { id: None, save: None });
         assert_eq!(Command::from_json(r#"{"command":"enhance.run_all"}"#).unwrap(), Command::EnhanceRunAll { save: None, again: false });
         let parsed = Command::from_json(r#"{"command":"export.run","args":{"spec":{"format":{"format":"jpeg","quality":90},"suffix":"-big"}}}"#).unwrap();
-        assert!(matches!(parsed, Command::ExportRun { id: None, folder: None, spec } if spec.suffix == "-big"));
+        assert!(
+            matches!(parsed, Command::ExportRun { id: None, folder: None, spec } if spec == ExportSpec { suffix: "-big".to_owned(), format: spec.format, ..ExportSpec::default() })
+        );
     }
 
     #[test]

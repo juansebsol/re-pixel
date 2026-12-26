@@ -56,6 +56,19 @@ impl ExportFormat {
     }
 }
 
+/// How much of the original photo's own information (EXIF) an export carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoInfo {
+    /// None of it.
+    #[default]
+    None,
+    /// When it was taken, the camera, lens and exposure, the description, author and copyright.
+    WithoutLocation,
+    /// The same, and where it was taken (GPS).
+    WithLocation,
+}
+
 /// An export request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportSpec {
@@ -64,11 +77,18 @@ pub struct ExportSpec {
     /// Appended to the source's file stem (`photo` → `photo-repixel.png`). Never empty, so an export can never
     /// take the source's own name.
     pub suffix: String,
+    /// Whether the file gets the original's modified date, and its created date on Windows and macOS, instead of the
+    /// date it was written.
+    #[serde(default)]
+    pub keep_file_date: bool,
+    /// What is kept of the photo's own information.
+    #[serde(default)]
+    pub photo_info: PhotoInfo,
 }
 
 impl Default for ExportSpec {
     fn default() -> Self {
-        ExportSpec { format: ExportFormat::Png, suffix: "-repixel".to_owned() }
+        ExportSpec { format: ExportFormat::Png, suffix: "-repixel".to_owned(), keep_file_date: false, photo_info: PhotoInfo::None }
     }
 }
 

@@ -519,7 +519,10 @@ impl RePixelApp {
                             self.say(&panels::job_label(&self.tr, &entry));
                         }
                         (JobKind::Export, repixel_core::JobState::Finished) => {
-                            let text = format!("{} {}", self.tr.t("Saved as"), entry.output.clone().unwrap_or_default());
+                            let mut text = format!("{} {}", self.tr.t("Saved as"), entry.output.clone().unwrap_or_default());
+                            for warning in &entry.warnings {
+                                text.push_str(&format!(" \u{b7} {}", panels::export_note(&self.tr, warning)));
+                            }
                             self.say(&text);
                             self.notice = Some(text);
                         }
@@ -772,14 +775,17 @@ impl RePixelApp {
         }
     }
 
-    /// Keeps the export window's choices (format, quality, suffix, folder) and exports the selected images' results
-    /// with them.
+    /// Keeps the export window's choices (format, quality, suffix, folder and what to keep of the originals) and
+    /// exports the selected images' results with them.
     pub(crate) fn export_with(&mut self, chosen: settings::ExportPrefs) {
         self.settings.update(|p| {
             p.export.format = chosen.format;
             p.export.quality = chosen.quality.clamp(1, 100);
             p.export.suffix = chosen.suffix;
             p.export.folder = chosen.folder;
+            p.export.keep_file_date = chosen.keep_file_date;
+            p.export.keep_photo_info = chosen.keep_photo_info;
+            p.export.keep_location = chosen.keep_location;
         });
         let prefs = self.settings.get();
         let (spec, folder) = (prefs.export_spec(), prefs.export_folder());

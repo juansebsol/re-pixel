@@ -29,7 +29,8 @@ the pin, not yet added), **future** (later phases or optional), **unavailable** 
 | `craft-platform` (`open::open_external`) | craft-libs | MIT OR Apache-2.0 | facade `platform` | Opens a model file's address in the browser when its download failed | facade (ui-egui) | **in use** |
 | `craft-ui-canvas` (`Canvas`, `RasterDisplay`, `HandTool`, `ViewCommands`) | craft-libs | MIT OR Apache-2.0 | via facade `ui` | Viewport: zoom, pan, fit, 100%, large-image textures | transitive | **in use** |
 | `craft-host` (`JobQueue`, `ThreadJobs`, `Host`) | craft-libs | MIT OR Apache-2.0 | always on | Background decoding, host services | transitive | **in use** |
-| `craft-metadata` | craft-libs | MIT OR Apache-2.0 | facade `metadata` | Metadata preservation in exports (Phase 4) | — | **planned** (orientation already comes from the codecs) |
+| `craft-metadata` | craft-libs | MIT OR Apache-2.0 | facade `metadata` | Finds a source's EXIF block, for exports that keep it | facade (image-io) | **in use** |
+| `craft-tiff` | craft-libs | MIT OR Apache-2.0 | facade `tiff` | Reads and writes the directories of an EXIF block | facade (image-io) | **in use** |
 | `craft-settings`, `craft-keymap`, `craft-menu` | craft-libs | MIT OR Apache-2.0 | facade `settings`, `keymap`, `menu` | Preferences, shortcuts, menu bar (Phase 1–2) | — | **planned** |
 | `craft-mcp-server`, `craft-control`, `craft-ai-agents` | craft-libs / craft-ai-integrations | MIT OR Apache-2.0 | — | `repixel-cli mcp`, launcher agents (Phase 6) | — | **future** |
 | `craft-gpu` (`configure`) | craft-libs | MIT OR Apache-2.0 | facade `gpu-startup` | How the window reaches the graphics card on Windows: Direct3D 12, OpenGL where that cannot draw it, and the shader compiler that is part of Windows | facade (ui-egui) | **in use** |

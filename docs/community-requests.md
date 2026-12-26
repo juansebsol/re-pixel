@@ -18,7 +18,7 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
 | [4](#4-a-flatpak-for-linux) | A Flatpak for Linux | Linux | 2026-12-11 | Planned |
 | [5](#5-choose-where-models-are-installed) | Choose where models are installed | Models | by many people | Shipped in 0.4.0 |
 | [6](#6-remove-dust-and-scratches-from-film-scans) | Remove dust and scratches from film scans | Restoration | 2026-12-12, [GitHub #13](https://github.com/juansebsol/re-pixel/issues/13) | Shipped in 0.5.0 |
-| [7](#7-keep-the-original-files-date) | Keep the original file's date | Export | 2026-12-14, [GitHub #19](https://github.com/juansebsol/re-pixel/issues/19) | New |
+| [7](#7-keep-the-original-files-date) | Keep the original file's date | Export | 2026-12-14, [GitHub #19](https://github.com/juansebsol/re-pixel/issues/19) | In progress |
 | [8](#8-cuda-on-nvidia-graphics-cards) | CUDA on NVIDIA graphics cards | Graphics cards | 2026-12-13, [GitHub #16](https://github.com/juansebsol/re-pixel/issues/16) | New |
 | [9](#9-save-settings-as-named-presets) | Save settings as named presets | Settings | 2026-12-20 | New |
 | [10](#10-an-appimage-for-linux) | An AppImage for Linux | Linux | 2026-12-18, [GitHub #29](https://github.com/juansebsol/re-pixel/issues/29) | New |
@@ -116,20 +116,28 @@ To suggest something, [open an issue](https://github.com/juansebsol/re-pixel/iss
 ## 7. Keep the original file's date
 
 - **Asked:** 2026-12-14 in [GitHub issue #19](https://github.com/juansebsol/re-pixel/issues/19).
-- **What they want:** an option to give every processed image the same date as the original file.
-- **Today:** an export is a new file, so it gets the date it was written. Export also writes only the colour
-  profile, so the original's EXIF data, including the date the photo was taken, is not copied either.
-- **What it would take:**
-  - an export option, remembered between runs: after writing the result, set its modified date (and its created
-    date on Windows and a Mac; Linux files have none to set) to the original's, through the standard library's
-    file times, with no new dependency;
-  - the option in the export settings, in the CLI and in the export command's arguments, so automation can use it;
-  - asking whether the file's date is enough: photo libraries mostly sort by the date taken inside the photo
-    (EXIF), and copying that means writing the original's metadata into the export, a larger change;
-  - a test that an export with the option has the original's modified date.
-- **Code:** `write_export` in `crates/image-io/src/export.rs`, `ExportSpec` in `crates/core/src/export.rs`, and
-  the `export.run` and `export.run_selection` commands in `crates/engine/src/commands/mod.rs`.
-- **Status:** New.
+- **What they want:** every processed image with the same date as the original file. Asked which date, they answered on
+  2026-12-16: the created and modified dates the file manager shows, and also the information inside the photo (EXIF),
+  so that nothing is lost when many photos are enhanced at once. Both as check boxes in the export window, not hidden
+  in Preferences.
+- **Today:**
+  - the file's dates: "Keep the original file's dates" in the export window, off by default and remembered. The result
+    gets the original's modified date, and its created date on Windows and a Mac (Linux lets no program set one). Also
+    in Preferences, for results saved automatically, as `--keep-file-date` on the CLI and as `keep_file_date` in the
+    export commands. A date that cannot be kept is reported and does not fail the export;
+  - the photo's information: "Keep the photo's information" in the same places (`--keep-photo-info`, `photo_info`), off
+    by default. The result gets the original's EXIF: when it was taken, the camera, lens and exposure, the description,
+    author and copyright. Rotation, size and colour space describe the new picture. Damaged data is reported and does
+    not fail the export;
+  - the place: left out unless "Include where the photo was taken" is chosen too (`--keep-location`), so nobody shares
+    it without knowing.
+- **Not kept:** the embedded thumbnail, the camera maker's own data, serial numbers and the owner's name. Captions and
+  keywords that photo editors write (XMP, IPTC) would be separate work. Some programs read EXIF only from JPEG files,
+  not from PNG.
+- **Code:** `crates/image-io/src/dates.rs`, `crates/image-io/src/photo_info.rs`, `write_export` in
+  `crates/image-io/src/export.rs`, `ExportSpec` in `crates/core/src/export.rs`, and the export window in
+  `crates/ui-egui/src/panels.rs`.
+- **Status:** Built on the branch `keep-file-date`, not released yet.
 
 ## 8. CUDA on NVIDIA graphics cards
 

@@ -46,7 +46,7 @@ fn a_refused_command_fails_the_process() {
 /// A real `w × h` PNG written through the shared encoder.
 fn real_png(dir: &std::path::Path, w: u32, h: u32) -> std::path::PathBuf {
     let pixels = repixel_image_io::DisplayImage::from_rgba(repixel_core::Dimensions::new(w, h).unwrap(), vec![200; (w * h * 4) as usize]).unwrap();
-    let spec = repixel_core::ExportSpec { format: repixel_core::ExportFormat::Png, suffix: "-t".into() };
+    let spec = repixel_core::ExportSpec { suffix: "-t".into(), ..Default::default() };
     repixel_image_io::write_export(&pixels, &spec, &dir.join("photo.png"), dir).unwrap().path
 }
 

@@ -13,7 +13,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use repixel_core::{
     Colorize, CropRatio, DEFAULT_COLOR_STRENGTH, DustRemoval, EnhanceSettings, ExportFormat, ExportSpec, FaceRestore, JobId, JobState, JpegQuality,
-    MAX_RATIO_SIDE, Orientation, PhotoVersion, Region, ScaleRequest, SourceDetail, Straighten, UpscaleModel,
+    MAX_RATIO_SIDE, Orientation, PhotoInfo, PhotoVersion, Region, ScaleRequest, SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_engine::{COMMANDS, Command, DownloadModel, Engine, JobEntry, JobKind, Outcome, Services, UnreadCard};
 use repixel_inference::Inference;
@@ -75,6 +75,17 @@ enum Cmd {
         /// Added to each source's name.
         #[arg(long, default_value = "-repixel")]
         suffix: String,
+        /// Give each result its original's modified date, and its created date on Windows and macOS, instead of the
+        /// date it is written.
+        #[arg(long)]
+        keep_file_date: bool,
+        /// Keep each photo's own information (EXIF) in its result: when it was taken, the camera, lens and exposure,
+        /// the description, author and copyright. Where it was taken is left out.
+        #[arg(long)]
+        keep_photo_info: bool,
+        /// With --keep-photo-info, keep where the photo was taken (GPS) as well.
+        #[arg(long, requires = "keep_photo_info")]
+        keep_location: bool,
         /// The model: general (small and fast, for slightly soft photos), photo (fur, foliage and landscapes, also
         /// noisy or compressed; needs a graphics card), web-photo (downscaled, recompressed web photos; needs a
         /// graphics card), art (drawings, anime, cartoons), text (screenshots and scans, 2× per pass; needs a
@@ -412,6 +423,9 @@ fn main() -> ExitCode {
             format,
             quality,
             suffix,
+            keep_file_date,
+            keep_photo_info,
+            keep_location,
             model,
             creativity,
             photo_version,
@@ -473,7 +487,12 @@ fn main() -> ExitCode {
             };
             let turn = rotate.and_then(|t| Orientation::new(t, false).ok()).unwrap_or_default();
             let crop = Prepare { orientation: mirror.then(turn), straighten: straighten.unwrap_or_default(), crop };
-            return upscale(&mut engine, files, setup, crop, ExportSpec { format, suffix }, out, cli.json);
+            let photo_info = match (keep_photo_info, keep_location) {
+                (false, _) => PhotoInfo::None,
+                (true, false) => PhotoInfo::WithoutLocation,
+                (true, true) => PhotoInfo::WithLocation,
+            };
+            return upscale(&mut engine, files, setup, crop, ExportSpec { format, suffix, keep_file_date, photo_info }, out, cli.json);
         }
         Cmd::Run { commands } => commands.iter().map(|c| Command::from_json(c)).collect(),
     };
