@@ -73,7 +73,7 @@ enum Cmd {
         #[arg(long, default_value_t = 92)]
         quality: u8,
         /// Added to each source's name.
-        #[arg(long, default_value = "-repixel")]
+        #[arg(long, default_value = "-repixel", allow_hyphen_values = true)]
         suffix: String,
         /// The model: general (small and fast, for slightly soft photos), photo (fur, foliage and landscapes, also
         /// noisy or compressed; needs a graphics card), web-photo (downscaled, recompressed web photos; needs a
