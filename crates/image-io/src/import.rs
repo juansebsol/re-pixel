@@ -208,8 +208,7 @@ pub fn probe(path: &Path, limits: &ImportLimits) -> Result<SourceInfo, ImportErr
 /// Decodes the file at `path` for display: limits checked from the header first, orientation applied, the
 /// embedded profile converted to sRGB, 8 bits per channel.
 pub fn load_display(path: &Path, limits: &ImportLimits) -> Result<DisplayImage, ImportError> {
-    let len = file_len(path, limits)?;
-    let bytes = read_at_most(path, len)?;
+    let bytes = read_whole(path, limits)?;
     let (format, (width, height)) = probe_header(&bytes)?;
     if !limits.admits(width, height) {
         return Err(ImportError::TooLarge { width, height, max_pixels: limits.max_pixels, max_edge: limits.max_edge });
@@ -248,6 +247,11 @@ fn file_len(path: &Path, limits: &ImportLimits) -> Result<u64, ImportError> {
         return Err(ImportError::FileTooLarge { bytes: meta.len(), max: limits.max_file_bytes });
     }
     Ok(meta.len())
+}
+
+/// Reads the file at `path`, when it is within the limits.
+pub(crate) fn read_whole(path: &Path, limits: &ImportLimits) -> Result<Vec<u8>, ImportError> {
+    read_at_most(path, file_len(path, limits)?)
 }
 
 /// Reads at most `max` bytes, so a file that grows while it is read cannot exceed the limit.

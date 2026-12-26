@@ -1277,7 +1277,7 @@ mod tests {
     /// Writes a real `w × h` PNG named `<stem>-t.png` into `dir` through the shared encoder.
     fn real_png(dir: &Path, stem: &str, w: u32, h: u32) -> PathBuf {
         let pixels = repixel_image_io::DisplayImage::from_rgba(Dimensions::new(w, h).unwrap(), vec![90; (w * h * 4) as usize]).unwrap();
-        let spec = repixel_core::ExportSpec { format: repixel_core::ExportFormat::Png, suffix: "-t".into() };
+        let spec = repixel_core::ExportSpec { suffix: "-t".into(), ..Default::default() };
         repixel_image_io::write_export(&pixels, &spec, &dir.join(format!("{stem}.png")), dir).unwrap().path
     }
 
@@ -1591,7 +1591,7 @@ mod tests {
             rgba[(y * 40 + x) * 4..][..3].fill(255);
         }
         let pixels = repixel_image_io::DisplayImage::from_rgba(Dimensions::new(40, 30).unwrap(), rgba).unwrap();
-        let spec = repixel_core::ExportSpec { format: repixel_core::ExportFormat::Png, suffix: "-dusty".into() };
+        let spec = repixel_core::ExportSpec { suffix: "-dusty".into(), ..Default::default() };
         repixel_image_io::write_export(&pixels, &spec, &dir.join("a.png"), dir).unwrap().path
     }
 

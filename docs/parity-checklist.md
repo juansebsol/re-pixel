@@ -30,7 +30,9 @@ The professional upscaling workflow RePixel aims for, described in our own words
 | Processing | GPU acceleration | 🟡 the graphics card through Burn on Apple Silicon (General: about 4 µs per source pixel end to end on an M4; Web photo: about 17 µs), shown in the status bar; registered but not measured on Windows or Linux |
 | Processing | Batch over the whole queue | ✅ Enhance All (window, `enhance.run_all`, CLI), Stop All, each result saved as it is made when asked |
 | Export | Format, quality, destination, never overwrite the source | ✅ PNG or JPEG with quality, name suffix, beside each original or a chosen folder, sRGB profile, never overwrites; in the export window Export opens, Preferences and the CLI |
-| Export | TIFF, 16-bit, keeping metadata and the original colour profile | ⬜ |
+| Export | Keep the original's file dates | ✅ modified, and created on Windows and macOS; a check box in the export window, Preferences and the CLI; off by default |
+| Export | Keep the photo's information (EXIF) | ✅ date taken, camera, lens, exposure, description, author, copyright; the place only when asked; same places as above; off by default. Captions and keywords in XMP or IPTC are not kept |
+| Export | TIFF, 16-bit, keeping the original colour profile | ⬜ |
 | Models | Download and setup from a catalogue | 🟡 General, Web photo and the face model (terms accepted first) download from their publishers, checked by size and SHA-256; a local file still installs; no catalogue of further models yet |
 | Automation | CLI over the same engine | ✅ commands, run, inspect, models status and install, upscale |
 | Automation | MCP with read/write roots | ⬜ |

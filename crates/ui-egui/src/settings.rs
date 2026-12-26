@@ -8,7 +8,7 @@
 use craft::settings::{DocumentMut, MigrateError, Settings};
 use craft::theme::ModeChoice;
 use craft::ui::patterns::preferences::{PageInfo, SettingRule, SettingsDocument, StandardPage};
-use repixel_core::{ExportFormat, ExportSpec, JpegQuality};
+use repixel_core::{ExportFormat, ExportSpec, JpegQuality, PhotoInfo};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -36,15 +36,47 @@ pub struct ExportPrefs {
     pub suffix: String,
     /// The folder results are saved in; empty: beside each original.
     pub folder: String,
+    /// Give each result its original's file dates instead of the date it is written.
+    pub keep_file_date: bool,
+    /// Keep the photo's own information (EXIF) in each result, without where it was taken.
+    pub keep_photo_info: bool,
+    /// With `keep_photo_info`, keep where the photo was taken as well.
+    pub keep_location: bool,
     /// Save each result as soon as it is made (Enhance and Enhance All).
     pub save_automatically: bool,
 }
 
 impl Default for ExportPrefs {
     fn default() -> Self {
-        ExportPrefs { format: "png".to_owned(), quality: 92, suffix: "-repixel".to_owned(), folder: String::new(), save_automatically: false }
+        ExportPrefs {
+            format: "png".to_owned(),
+            quality: 92,
+            suffix: "-repixel".to_owned(),
+            folder: String::new(),
+            keep_file_date: false,
+            keep_photo_info: false,
+            keep_location: false,
+            save_automatically: false,
+        }
     }
 }
+
+/// The choice to keep the original's file dates, and what it keeps: only Windows and macOS let a program set a file's
+/// created date.
+pub(crate) const KEEP_FILE_DATE: (&str, &str) = if cfg!(any(windows, target_os = "macos")) {
+    ("Keep the original file's dates", "The saved file gets the original's modified and created dates, not today's.")
+} else {
+    ("Keep the original file's modified date", "The saved file gets the original's modified date, not today's.")
+};
+
+/// The choice to keep the photo's own information, and what it keeps.
+pub(crate) const KEEP_PHOTO_INFO: (&str, &str) = (
+    "Keep the photo's information",
+    "The saved file gets the photo's date, camera, lens, exposure, description, author and copyright. Some programs show them only in JPEG files.",
+);
+
+/// The choice, under [`KEEP_PHOTO_INFO`], to keep the place too.
+pub(crate) const KEEP_LOCATION: (&str, &str) = ("Include where the photo was taken", "Anyone who gets the saved file can see the place.");
 
 /// How the window looks and is laid out.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -107,12 +139,18 @@ impl Prefs {
         }
     }
 
-    /// What an export writes: the format, the quality and the name suffix, with safe fallbacks.
+    /// What an export writes: the format, the quality, the name suffix, the file dates and the photo's information, with
+    /// safe fallbacks.
     pub fn export_spec(&self) -> ExportSpec {
         let quality = u8::try_from(self.export.quality).ok().and_then(|q| JpegQuality::new(q).ok()).unwrap_or(JpegQuality::DEFAULT);
         let format = if self.export.format == "jpeg" { ExportFormat::Jpeg { quality } } else { ExportFormat::Png };
         let suffix = if self.export.suffix.trim().is_empty() { ExportSpec::default().suffix } else { self.export.suffix.trim().to_owned() };
-        ExportSpec { format, suffix }
+        let photo_info = match (self.export.keep_photo_info, self.export.keep_location) {
+            (false, _) => PhotoInfo::None,
+            (true, false) => PhotoInfo::WithoutLocation,
+            (true, true) => PhotoInfo::WithLocation,
+        };
+        ExportSpec { format, suffix, keep_file_date: self.export.keep_file_date, photo_info }
     }
 
     /// The folder results go to, or `None` for beside each original.
@@ -161,6 +199,9 @@ pub(crate) fn document(saved: Prefs) -> Option<SettingsDocument<Prefs>> {
         SettingRule::new("export.quality").label("JPEG quality").int(1..=100).shown_when("export.format", "jpeg"),
         SettingRule::new("export.suffix").label("Name suffix").help("Added to the file name: photo-repixel.png."),
         SettingRule::new(crate::preferences::EXPORT_FOLDER).label("Folder").custom_rows(),
+        SettingRule::new("export.keepFileDate").label(KEEP_FILE_DATE.0).help(KEEP_FILE_DATE.1),
+        SettingRule::new("export.keepPhotoInfo").label(KEEP_PHOTO_INFO.0).help(KEEP_PHOTO_INFO.1),
+        SettingRule::new("export.keepLocation").label(KEEP_LOCATION.0).help(KEEP_LOCATION.1).shown_when("export.keepPhotoInfo", "true"),
         SettingRule::new("export.saveAutomatically").label("Save results automatically"),
     ];
     let pages = vec![

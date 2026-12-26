@@ -4,7 +4,7 @@
 use craft::settings::{Location, SettingsStore};
 use craft::ui::shell::app::ShellApp as _;
 use craft::ui::testing::Fixture;
-use repixel_core::{Colorize, ComparisonMode, Dimensions, DustRemoval, ExportFormat, ExportSpec};
+use repixel_core::{Colorize, ComparisonMode, Dimensions, DustRemoval, ExportSpec, PhotoInfo};
 use repixel_engine::{Command, Engine, Services};
 use repixel_image_io::{DisplayImage, write_export};
 use repixel_ui_egui::commands::{AppCommands, EnhanceCommands, PanelCommands};
@@ -19,7 +19,7 @@ use std::time::Duration;
 /// A real `w × h` PNG named `photo-t.png` in `dir`, written through the shared encoder.
 fn real_png(dir: &Path, w: u32, h: u32) -> PathBuf {
     let pixels = DisplayImage::from_rgba(Dimensions::new(w, h).unwrap(), [30, 160, 90, 255].repeat((w * h) as usize)).unwrap();
-    let spec = ExportSpec { format: ExportFormat::Png, suffix: "-t".into() };
+    let spec = ExportSpec { suffix: "-t".into(), ..ExportSpec::default() };
     write_export(&pixels, &spec, &dir.join("photo.png"), dir).unwrap().path
 }
 
@@ -507,6 +507,81 @@ fn export_asks_for_its_choices_in_a_window_and_keeps_them_only_when_exporting() 
     settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Saved as")));
     assert_eq!(format(&app).as_deref(), Some("jpeg"), "the choice made for this export is kept for the next");
     assert!(dir.path().join("photo-t-repixel.jpg").is_file(), "the result was written as JPEG");
+}
+
+#[test]
+fn keeping_file_dates_is_chosen_by_keyboard_in_the_export_window_and_says_when_they_could_not_be_kept() {
+    use craft::egui::{Key, Modifiers};
+    use craft::ui::testing::access::{focused_key, name};
+    let dir = tempfile::tempdir().unwrap();
+    let path = real_png(dir.path(), 20, 12);
+    let taken = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(taken).unwrap();
+    let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
+    dispatch(&app, Command::FileOpen { paths: vec![path.clone()] });
+    settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Stand-in model")));
+    run(&app, EnhanceCommands::Run);
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Done"));
+    let kept = |app: &Shared| app.borrow().as_ref().map(|a| a.settings().export.keep_file_date);
+    let modified = |name: &str| std::fs::metadata(dir.path().join(name)).and_then(|m| m.modified()).ok();
+    assert_eq!(kept(&app), Some(false), "off until it is chosen");
+    let open = fixture.by_label("Export 1 image").expect("Export at the panel's foot");
+    fixture.click(&open).settle();
+    let on_the_box = |fixture: &Fixture| name(fixture.tree(), focused_key(fixture.tree())).is_some_and(|n| n.starts_with("Keep the original file's"));
+    for _ in 0..20 {
+        if on_the_box(&fixture) {
+            break;
+        }
+        fixture.key(Key::Tab, Modifiers::NONE).settle();
+    }
+    assert!(on_the_box(&fixture), "Tab reaches the check box");
+    fixture.key(Key::Space, Modifiers::NONE).settle();
+    let export = fixture.by_label("Export").expect("the window exports");
+    fixture.click(&export).settle();
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Saved"));
+    assert_eq!(kept(&app), Some(true), "the choice is kept for the next export");
+    assert_eq!(modified("photo-t-repixel.png"), Some(taken));
+    // With the original gone the result is still saved, and the window says what it lacks.
+    std::fs::remove_file(&path).unwrap();
+    let open = fixture.by_label("Export 1 image").unwrap();
+    fixture.click(&open).settle();
+    let export = fixture.by_label("Export").unwrap();
+    fixture.click(&export).settle();
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s == "Saved, with a note"));
+    assert!(shown.iter().any(|t| t.starts_with("Note:")), "the panel says what was not kept: {shown:?}");
+    assert!(modified("photo-t-repixel-2.png").is_some(), "the result is there");
+}
+
+#[test]
+fn the_place_is_offered_only_with_the_photos_information_and_starts_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = real_png(dir.path(), 20, 12);
+    let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
+    dispatch(&app, Command::FileOpen { paths: vec![path] });
+    settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Stand-in model")));
+    run(&app, EnhanceCommands::Run);
+    settle_until(&mut fixture, |t| t.iter().any(|s| s == "Done"));
+    let chosen = |app: &Shared| app.borrow().as_ref().map(|a| a.settings().export_spec().photo_info);
+    assert_eq!(chosen(&app), Some(PhotoInfo::None), "off until it is chosen");
+    let open = fixture.by_label("Export 1 image").expect("Export at the panel's foot");
+    fixture.click(&open).settle();
+    assert!(fixture.by_label("Include where the photo was taken").is_none());
+    let info = fixture.by_label("Keep the photo's information").expect("the window offers the photo's information");
+    fixture.click(&info).settle();
+    assert!(fixture.by_label("Include where the photo was taken").is_some(), "the place is a choice of its own");
+    let export = |fixture: &mut Fixture| {
+        let export = fixture.by_label("Export").expect("the window exports");
+        fixture.click(&export).settle();
+        settle_until(fixture, |t| t.iter().any(|s| s == "Saved"));
+    };
+    export(&mut fixture);
+    assert_eq!(chosen(&app), Some(PhotoInfo::WithoutLocation), "the place is left out unless it is chosen");
+    let open = fixture.by_label("Export 1 image").unwrap();
+    fixture.click(&open).settle();
+    let place = fixture.by_label("Include where the photo was taken").expect("the first choice was kept");
+    fixture.click(&place).settle();
+    export(&mut fixture);
+    assert_eq!(chosen(&app), Some(PhotoInfo::WithLocation));
 }
 
 #[test]
