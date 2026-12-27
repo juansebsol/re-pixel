@@ -167,8 +167,8 @@ pub(crate) fn device() -> BurnDevice {
     APPLE_VULKAN.as_ref().map(|(device, _, _)| device.clone()).unwrap_or_default()
 }
 
-/// Whether a Linux GPU needs shorter bursts of work on the shared desktop.
-pub(crate) fn apple_vulkan() -> bool {
+/// Whether the requested Apple Vulkan device initialized successfully.
+pub fn apple_vulkan() -> bool {
     APPLE_VULKAN.is_some()
 }
 
@@ -554,6 +554,11 @@ impl LoadedDiffusion {
         // Every header is checked before anything reaches a graphics card.
         let mut transformer_weights = Weights::open(transformer).map_err(|e| not_this_model(&e))?;
         let mut vae_weights = Weights::open(&vae_path).map_err(|e| not_this_model(&e))?;
+        // Both resident loaders reserve the block list before reading its tensors.
+        let has_block = |i| transformer_weights.has(&format!("visual_transformer_blocks.{i}.self_attention.out_layer.weight"));
+        if !(0..config.num_visual_blocks).all(has_block) || has_block(config.num_visual_blocks) {
+            return Err(not_this_model(&WeightsError::Config("the block count does not match the weights".to_owned())));
+        }
         let packed = transformer_weights.holds(Dtype::U8);
         if packed && turns == Turns::On && engine == TransformerEngine::Burn {
             crate::transformer_burn::check_blocks(&transformer_weights, &config)?;

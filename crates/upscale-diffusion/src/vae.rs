@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn a_residual_block_made_in_strips_gives_the_whole_layers_result() {
-        if !crate::graphics_card_answers() {
+        if !crate::gpu::available(true) {
             return;
         }
         let device = Device::default();
@@ -708,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_group_norm_read_a_few_groups_at_a_time_has_the_whole_tensors_statistics() {
-        if !crate::graphics_card_answers() {
+        if !crate::gpu::available(true) {
             return;
         }
         let device = Device::default();
@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_doubling_made_in_strips_gives_the_whole_layers_result() {
-        if !crate::graphics_card_answers() {
+        if !crate::gpu::available(true) {
             return;
         }
         let device = Device::default();
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn a_down_sampling_made_in_strips_gives_the_whole_layers_result() {
-        if !crate::graphics_card_answers() {
+        if !crate::gpu::available(true) {
             return;
         }
         let device = Device::default();
@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn convolutions_as_matrix_products_give_burns_convolution() {
-        if !crate::graphics_card_answers() {
+        if !crate::gpu::available(true) {
             return;
         }
         let device = Device::default();

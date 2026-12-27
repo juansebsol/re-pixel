@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn a_q4_0_block_reaches_burn_with_its_values_and_scale() {
-        if !crate::graphics_card_answers() {
+        if !crate::gpu::available(true) {
             eprintln!("skipped: no graphics card answered");
             return;
         }

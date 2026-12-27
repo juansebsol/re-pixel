@@ -34,6 +34,9 @@
 
 mod config;
 mod gguf;
+#[cfg(test)]
+#[path = "../tests/it/gpu.rs"]
+mod gpu;
 mod klein;
 mod neighborhood;
 mod pieces;
@@ -54,8 +57,8 @@ pub use klein::{
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
 pub use runner::{
-    DiffusionRunner, GpuBuffer, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers, linux_adapter, linux_buffer,
-    linux_shared_gpu,
+    DiffusionRunner, GpuBuffer, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, apple_vulkan, graphics_card, graphics_card_answers, linux_adapter,
+    linux_buffer, linux_shared_gpu,
 };
 pub use version::Version;
 pub use weights::WeightsError;

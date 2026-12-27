@@ -10,13 +10,14 @@ use craft_ai_engine::LoadedModel;
 use craft_ai_engine::RunContext;
 use craft_ai_engine::testing::check_runner_paced;
 use repixel_upscale_diffusion::{
-    CONFIG_FILE, CREATIVITY_PARAM, DiffusionRunner, LoadedDiffusion, QUANTIZED_FILE, TRANSFORMER_FILE, TransformerEngine, Turns, VAE_FILE, Version, bicubic,
-    graphics_card, graphics_card_answers, quantize_transformer,
+    CONFIG_FILE, CREATIVITY_PARAM, DiffusionRunner, LoadedDiffusion, QUANTIZED_FILE, TRANSFORMER_FILE, TransformerEngine, Turns, VAE_FILE, Version,
+    apple_vulkan, bicubic, graphics_card, graphics_card_answers, linux_adapter, quantize_transformer,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod gpu;
 mod klein;
 mod lost;
 
@@ -24,18 +25,7 @@ mod lost;
 /// (GitHub's Linux and Windows runners have one), is skipped: the app does not run Fine detail on it either (on a PC it
 /// is refused as "no graphics card answered"), and on GitHub's Windows runner it failed under these tests' kernels.
 fn gpu() -> bool {
-    let answers = graphics_card().is_some() && graphics_card_answers();
-    if std::env::var("REPIXEL_GPU_REQUIRED").as_deref() == Ok("1") {
-        assert!(answers, "hardware GPU required for this test");
-        if cfg!(target_os = "linux") {
-            let adapter = repixel_upscale_diffusion::linux_adapter().expect("Burn needs a matching hardware adapter");
-            eprintln!("GPU: {} ({:?}, {:?})", adapter.name, adapter.device_type, adapter.backend);
-        }
-    }
-    if !answers {
-        eprintln!("skipped: no hardware graphics card answered");
-    }
-    answers
+    gpu::available(false)
 }
 
 /// Whether Candle reaches the graphics card: through Metal, on a Mac only.
@@ -504,6 +494,16 @@ fn a_light_layout_that_does_not_fit_is_refused() {
         std::fs::write(&file, serde_json::to_vec(&wrong).unwrap()).unwrap();
         assert_eq!(LoadedDiffusion::load(&weights).err().unwrap_or_else(|| panic!("{why}: refused")).kind, ErrorKind::Unsupported, "{why}");
     }
+    let mut oversized = config.clone();
+    let heads = usize::MAX / 3 / 32 + 1;
+    oversized["model_dim"] = (heads * 32).into();
+    oversized["flash_layout"][0][0] = heads.into();
+    std::fs::write(&file, oversized.to_string()).unwrap();
+    let packed = dir.path().join(Version::Light.quantized_file());
+    quantize_transformer(&weights, &packed).unwrap();
+    let error = LoadedDiffusion::load_taking_turns(&packed, true, TransformerEngine::Burn, Turns::On).err().expect("joined projections overflow");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("too wide for its modulation table"));
     let full = DiffusionRunner::new().unwrap();
     assert!(craft_ai_engine::ModelRunner::load(&full, &weights).is_err(), "each version's runner takes its own files");
 }
@@ -520,6 +520,20 @@ fn file_with(header: &str, data: usize) -> Vec<u8> {
 fn damaged_and_hostile_weight_files_are_errors_not_panics() {
     let dir = tempfile::tempdir().unwrap();
     let weights = synthetic(dir.path());
+    let config = dir.path().join(CONFIG_FILE);
+    let original = std::fs::read(&config).unwrap();
+    let mut dimensions: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let blocks = dimensions["num_visual_blocks"].as_u64().unwrap();
+    for count in [blocks - 1, blocks + 1, u64::MAX] {
+        dimensions["num_visual_blocks"] = count.into();
+        std::fs::write(&config, dimensions.to_string()).unwrap();
+        for engine in [TransformerEngine::Burn, TransformerEngine::Candle] {
+            let error = LoadedDiffusion::load_taking_turns(&weights, true, engine, Turns::Off).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Unsupported);
+            assert!(error.to_string().contains("block count"));
+        }
+    }
+    std::fs::write(&config, original).unwrap();
     let mut huge_header = u64::MAX.to_le_bytes().to_vec();
     huge_header.extend(b"{}");
     let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -549,9 +563,9 @@ fn damaged_and_hostile_weight_files_are_errors_not_panics() {
     dimensions["model_dim"] = (usize::MAX - 31).into();
     std::fs::write(&config, dimensions.to_string()).unwrap();
     let load = || LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::On);
-    let error = load().err().expect("packed row length overflows");
+    let error = load().err().expect("model width overflows the modulation table");
     assert_eq!(error.kind, ErrorKind::Unsupported);
-    assert!(error.to_string().contains("too wide"));
+    assert!(error.to_string().contains("too wide for its modulation table"));
 
     dimensions["axes_dims"] = serde_json::json!([usize::MAX - 1, 2, 2]);
     std::fs::write(&config, dimensions.to_string()).unwrap();
@@ -596,9 +610,14 @@ fn the_8_bit_file_gives_what_quantizing_as_it_is_read_gives() {
 
 #[test]
 fn packed_blocks_are_checked_before_use_and_read_on_demand() {
+    check_packed_blocks(Version::Full, synthetic);
+    check_packed_blocks(Version::Light, |dir| synthetic_light(dir, 8));
+}
+
+fn check_packed_blocks(version: Version, make: fn(&Path) -> PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let q8 = dir.path().join(QUANTIZED_FILE);
-    quantize_transformer(&synthetic(dir.path()), &q8).unwrap();
+    let q8 = dir.path().join(version.quantized_file());
+    quantize_transformer(&make(dir.path()), &q8).unwrap();
     let load = || LoadedDiffusion::load_taking_turns(&q8, true, TransformerEngine::Burn, Turns::On);
     let mut file = std::fs::read(&q8).unwrap();
     let key = b"visual_transformer_blocks.1.self_attention.key_norm.weight";
@@ -615,6 +634,10 @@ fn packed_blocks_are_checked_before_use_and_read_on_demand() {
     file[offset] = key[0];
     std::fs::write(&q8, file).unwrap();
     let model = load().unwrap();
+    let resident = LoadedDiffusion::load_taking_turns(&q8, true, TransformerEngine::Burn, Turns::Off).unwrap();
+    let tile = scene(16);
+    assert_eq!(model.upscale_rgb(&tile, 16, 4).unwrap(), resident.upscale_rgb(&tile, 16, 4).unwrap());
+    drop(resident);
     // A cached model would still finish the tile after its file was truncated.
     std::fs::File::create(&q8).unwrap();
     let error = model.upscale_rgb(&scene(16), 16, 4).unwrap_err();

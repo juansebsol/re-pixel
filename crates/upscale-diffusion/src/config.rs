@@ -84,6 +84,10 @@ impl Config {
         if self.model_dim == 0 || !self.model_dim.is_multiple_of(head) || self.ff_dim == 0 || self.num_visual_blocks == 0 || self.time_dim == 0 {
             return Err("the widths do not fit together".to_owned());
         }
+        // Modulation is six model widths. Light's joined projections use at most three.
+        if self.model_dim.checked_mul(6).is_none() {
+            return Err("the model is too wide for its modulation table".to_owned());
+        }
         if self.baked_latent_size < 2 || !self.baked_latent_size.is_multiple_of(2) || self.baked_latent_size > MAX_LATENT {
             return Err(format!("the latent side must be even and at most {MAX_LATENT}"));
         }

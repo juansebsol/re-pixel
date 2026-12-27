@@ -312,9 +312,6 @@ impl HostTransformer {
         let light = config.is_light();
         let timesteps = config.baked_timesteps.len();
         let patch = LATENT_CHANNELS * 4;
-        if r.weights.has(&format!("visual_transformer_blocks.{}.self_attention.out_layer.weight", config.num_visual_blocks)) {
-            return Err(WeightsError::Config("the weights have more blocks than the configuration".to_owned()).into());
-        }
         let bridge = if light { Some((r.linear("bridge", width, width, false, Kind::Activations)?, r.floats("bridge_bias", [width])?)) } else { None };
         let embed = r.linear("visual_embeddings.in_layer", patch, width, true, Kind::Activations)?;
         let time_embed = r.floats("time_embed_table", [timesteps, config.time_dim])?;

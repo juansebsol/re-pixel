@@ -102,3 +102,10 @@ pub fn quantize_transformer(source: &Path, target: &Path) -> Result<(), WeightsE
     file.get_ref().sync_all().map_err(write)?;
     Ok(())
 }
+
+#[test]
+fn packed_rows_reject_the_first_block_that_overflows() {
+    let blocks = usize::MAX / Q8_BLOCK_BYTES;
+    assert_eq!(packed_row_bytes(blocks * 32).ok(), Some(blocks * Q8_BLOCK_BYTES));
+    assert!(packed_row_bytes((blocks + 1) * 32).is_err());
+}

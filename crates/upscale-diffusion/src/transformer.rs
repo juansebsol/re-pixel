@@ -252,9 +252,6 @@ impl Transformer {
                 bias: r.f32(&format!("{p}.xattn_bias_table"), &[timesteps, width])?,
             });
         }
-        if r.weights.has(&format!("visual_transformer_blocks.{}.self_attention.out_layer.weight", config.num_visual_blocks)) {
-            return Err(WeightsError::Config("the weights have more blocks than the configuration".to_owned()).into());
-        }
         let bridge =
             if light { Some(Bridge { layer: r.linear("bridge", width, width, false, Kind::Bf16)?, bias: r.f32("bridge_bias", &[width])? }) } else { None };
         let embed = r.linear("visual_embeddings.in_layer", patch, width, true, Kind::Bf16)?;
