@@ -21,6 +21,8 @@ fn a_lost_card_ends_the_tile_and_asks_for_a_restart() {
     }
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "lost::a_lost_card_ends_the_tile_and_asks_for_a_restart", "--nocapture"])
+        // This child destroys the default device it creates below. An opt-in adapter would survive.
+        .env_remove("REPIXEL_APPLE_VULKAN")
         .env(LOSES_THE_CARD, "1")
         .spawn()
         .unwrap();

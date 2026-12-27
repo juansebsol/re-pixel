@@ -72,6 +72,9 @@ struct Conv {
     bias: Tensor<1>,
     stride: usize,
     pad: usize,
+    /// The weights as one matrix, `[out, k·k·in]` in (row, column, channel) order, where the convolution runs as
+    /// matrix products ([`GEMM_CONVOLUTIONS`]); `None` elsewhere.
+    matrix: Option<Tensor<2>>,
 }
 
 /// Rows `a..b` of `x`, `[1, C, H, W]`.
@@ -103,6 +106,8 @@ impl Conv {
             (1, Layers::InStrips) => POINT_STRIP_PIXELS,
             _ => STRIP_PIXELS,
         };
+        let budget = if crate::runner::apple_vulkan() { 8 << 20 } else { GEMM_COLUMN_ELEMENTS };
+        let pixels = if self.matrix.is_some() { pixels.min(budget / (k * k * self.weight.dims()[1]).max(1)) } else { pixels };
         ((pixels / wo.max(1)).max(1), ho, wo)
     }
 
@@ -161,8 +166,12 @@ impl Conv {
         let (s, p) = (self.stride, self.pad);
         let (rows, ho, wo) = self.strips([h, w], [right, bottom], layers);
         let edged = |x: Tensor<4>, top: usize, below: usize| if right + top + below > 0 { x.pad((0, right, top, below), PadMode::Constant(0.0)) } else { x };
+        let apply = |x, vertical| match &self.matrix {
+            Some(matrix) => self.forward_as_products(x, matrix, vertical),
+            None => conv2d(x, self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [vertical, p], [1, 1], 1)),
+        };
         if rows >= ho {
-            return conv2d(edged(input(0, h), 0, bottom), self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [p, p], [1, 1], 1));
+            return apply(edged(input(0, h), 0, bottom), p);
         }
         let (mut joined, mut output) = (Vec::new(), None);
         if layers == Layers::InStrips {
@@ -175,7 +184,7 @@ impl Conv {
             let end = ((r + n - 1) * s + k) as isize - p as isize;
             let (top, below) = ((-start).max(0) as usize, (end - h as isize).max(0) as usize);
             let (a, b) = (start.max(0) as usize, (end.max(0) as usize).min(h));
-            let strip = conv2d(edged(input(a, b), top, below), self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [0, p], [1, 1], 1));
+            let strip = apply(edged(input(a, b), top, below), 0);
             match output.take() {
                 Some(o) => output = Some(o.slice_assign([0..1, 0..out, r..r + n, 0..wo], strip)),
                 None => joined.push(strip),
@@ -190,7 +199,38 @@ impl Conv {
         }
         output.unwrap_or_else(|| Tensor::cat(joined, 2))
     }
+
+    /// Stack shifted views of one strip into columns. Interior strips already include their neighbouring rows.
+    fn forward_as_products(&self, x: Tensor<4>, matrix: &Tensor<2>, vertical: usize) -> Tensor<4> {
+        let [_, c, h, w] = x.dims();
+        let [out, _, k, _] = self.weight.dims();
+        let p = self.pad;
+        let rows = h + 2 * vertical + 1 - k;
+        let columns = if k == 1 {
+            x.reshape([c, h * w])
+        } else {
+            let x = x.pad((p, p, vertical, vertical), PadMode::Constant(0.0));
+            let shifted = (0..k * k).map(|i| x.clone().slice([0..1, 0..c, i / k..i / k + rows, i % k..i % k + w]).reshape([c, rows * w])).collect();
+            Tensor::cat(shifted, 0)
+        };
+        let y = matrix.clone().matmul(columns) + self.bias.clone().reshape([out, 1]);
+        y.reshape([1, out, rows, w])
+    }
 }
+
+/// A convolution's weights `[out, in, k, k]` as the matrix [`Conv::forward_as_products`] multiplies by.
+fn as_matrix(weight: &Tensor<4>) -> Tensor<2> {
+    let [out, input, k, _] = weight.dims();
+    weight.clone().permute([0, 2, 3, 1]).reshape([out, k * k * input])
+}
+
+/// Whether the stride-1 convolutions run as matrix products ([`Conv::forward_as_products`]): on Linux, where Burn's
+/// convolution kernels reach about a sixth of its matrix products' speed on an RTX 3090 (docs/hardware-support.md).
+/// Elsewhere Burn's own convolution, as measured there.
+const GEMM_CONVOLUTIONS: bool = cfg!(target_os = "linux");
+/// The most elements a strip's stacked inputs may hold (64 Mi: 128 MB in f16, 256 MB in f32); twice as many is no
+/// faster on an RTX 3090.
+const GEMM_COLUMN_ELEMENTS: usize = 64 << 20;
 
 struct Norm {
     scale: Tensor<4>,
@@ -336,12 +376,9 @@ impl Builder<'_> {
         let bias = self.floats(&format!("{prefix}.bias"), &[out])?;
         // The down-sampling convolutions pad on the right and bottom themselves; the others pad by half the kernel.
         let pad = if stride == 1 { k / 2 } else { 0 };
-        let conv = Conv {
-            weight: Tensor::<4>::from_data(TensorData::new(weight, [out, input, k, k]), self.device).cast(self.dtype),
-            bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), self.device).cast(self.dtype),
-            stride,
-            pad,
-        };
+        let weight = Tensor::<4>::from_data(TensorData::new(weight, [out, input, k, k]), self.device).cast(self.dtype);
+        let matrix = (GEMM_CONVOLUTIONS && stride == 1).then(|| as_matrix(&weight));
+        let conv = Conv { weight, bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), self.device).cast(self.dtype), stride, pad, matrix };
         Ok((conv, out))
     }
 
@@ -515,7 +552,6 @@ impl Vae {
         if rgb != 3 {
             return Err(WeightsError::Config("the VAE does not decode to RGB".to_owned()));
         }
-        let _ = device.sync();
         Ok(Vae {
             device: device.clone(),
             layers,
@@ -538,7 +574,9 @@ impl Vae {
     }
 
     fn sync(&self) -> Result<(), Fault> {
-        sync(&self.device, "the VAE")
+        sync(&self.device, "the VAE")?;
+        crate::runner::ease_pressure(&self.device);
+        Ok(())
     }
 
     /// `tile`: `[3, S, S]` in 0..1. Returns the latent's mean, `[C, S/8, S/8]`, not scaled.
@@ -554,6 +592,9 @@ impl Vae {
                 return Err(Fault::Cancelled);
             }
             if let Some(c) = ds {
+                if crate::runner::apple_vulkan() {
+                    self.device.memory_cleanup();
+                }
                 x = c.after_edge(&x, self.layers);
                 self.sync()?;
             }
@@ -586,6 +627,9 @@ impl Vae {
                 return Err(Fault::Cancelled);
             }
             if let Some(c) = us {
+                if crate::runner::apple_vulkan() {
+                    self.device.memory_cleanup();
+                }
                 x = c.after_doubling(&x, self.layers);
                 self.sync()?;
             }
@@ -610,7 +654,7 @@ mod tests {
 
     fn conv(input: usize, output: usize, k: usize, stride: usize, seed: f32, device: &Device) -> Conv {
         let weight = pattern([output, input, k, k], seed, device).mul_scalar(1.0 / (input * k * k) as f64);
-        Conv { weight, bias: pattern([output], seed + 1.0, device).mul_scalar(0.1), stride, pad: if stride == 1 { k / 2 } else { 0 } }
+        Conv { matrix: None, weight, bias: pattern([output], seed + 1.0, device).mul_scalar(0.1), stride, pad: if stride == 1 { k / 2 } else { 0 } }
     }
 
     fn norm(channels: usize, seed: f32, device: &Device) -> Norm {
@@ -705,5 +749,25 @@ mod tests {
         let c = conv(8, 8, 3, 2, 8.0, &device);
         let difference = largest_difference(c.after_edge(&x, Layers::InStrips), whole_conv(&c, x.pad((0, 1, 0, 1), PadMode::Constant(0.0))));
         assert!(difference < ROUNDING, "the strips differ from the whole down-sampling by {difference}");
+    }
+
+    #[test]
+    fn convolutions_as_matrix_products_give_burns_convolution() {
+        if !crate::graphics_card_answers() {
+            return;
+        }
+        let device = Device::default();
+        for k in [1, 3] {
+            let mut c = conv(32, 24, k, 1, 2.0, &device);
+            let x = pattern([1, 32, 37, 29], 1.0, &device);
+            let reference = whole_conv(&c, x.clone());
+            c.matrix = Some(as_matrix(&c.weight));
+            let result = c.forward(x.clone());
+            assert!(largest_difference(result, reference.clone()) < ROUNDING);
+            if k == 3 {
+                let middle = c.forward_as_products(rows(&x, 3, 10), c.matrix.as_ref().unwrap(), 0);
+                assert!(largest_difference(middle, rows(&reference, 4, 9)) < ROUNDING);
+            }
+        }
     }
 }

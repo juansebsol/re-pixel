@@ -14,6 +14,11 @@ use std::path::Path;
 
 /// Bytes in one Q8_0 block of 32 values: an f16 scale and 32 signed bytes.
 pub(crate) const Q8_BLOCK_BYTES: usize = 34;
+
+pub(crate) fn packed_row_bytes(input: usize) -> Result<usize, WeightsError> {
+    (input / 32).checked_mul(Q8_BLOCK_BYTES).ok_or_else(|| WeightsError::Config("the packed weight row is too wide".to_owned()))
+}
+
 /// The format named in the file's metadata.
 pub const Q8_FORMAT: &str = "repixel-q8_0";
 
@@ -53,7 +58,7 @@ pub fn quantize_transformer(source: &Path, target: &Path) -> Result<(), WeightsE
         let entry = weights.entry(&name)?;
         let out = match entry.shape.as_slice() {
             [rows, input] if quantizable(&name, &entry.shape) => {
-                let packed = vec![*rows, input / 32 * Q8_BLOCK_BYTES];
+                let packed = vec![*rows, packed_row_bytes(*input)?];
                 Out { len: (packed[0] * packed[1]) as u64, name, dtype: Dtype::U8, shape: packed }
             }
             _ => Out { len: entry.shape.iter().product::<usize>() as u64 * entry.dtype.size(), name, dtype: entry.dtype, shape: entry.shape },

@@ -80,7 +80,7 @@ impl Config {
         if self.axes_dims.iter().any(|d| *d == 0 || d % 2 != 0) {
             return Err("each rotary axis needs an even, non-zero width".to_owned());
         }
-        let head: usize = self.axes_dims.iter().sum();
+        let head = self.axes_dims.into_iter().try_fold(0usize, usize::checked_add).ok_or("the rotary axes are too wide")?;
         if self.model_dim == 0 || !self.model_dim.is_multiple_of(head) || self.ff_dim == 0 || self.num_visual_blocks == 0 || self.time_dim == 0 {
             return Err("the widths do not fit together".to_owned());
         }
