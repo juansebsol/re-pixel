@@ -2,7 +2,6 @@
 //! computers with less memory. The one for this computer is marked as recommended. One this computer has too little
 //! memory for stays in view, cannot be chosen, and says why.
 
-use crate::app::whole_gb;
 use crate::tr::Tr;
 use craft::egui::Ui;
 use craft::theme::TypeRole;
@@ -35,9 +34,9 @@ pub(crate) fn name(version: FineDetailVersion) -> &'static str {
 /// What a version is good for, or why it cannot be chosen here.
 fn about(tr: &Tr, offered: &Offered<'_>) -> String {
     if let Some(needs) = offered.needs.filter(|n| n.short_of_memory) {
-        let wanted = tr.t("Needs {} GB of memory").replace("{}", &(needs.memory >> 30).to_string());
-        let Some(here) = needs.memory_here else { return wanted };
-        return format!("{wanted}; {}", tr.t("this computer has {} GB").replace("{}", &whole_gb(here).to_string()));
+        let wanted = tr.t("Needs {} GiB reported").replace("{}", &(needs.memory >> 30).to_string());
+        let Some(here) = needs.reported_memory_gib() else { return wanted };
+        return format!("{wanted}. {}", tr.t("This computer has {} GiB.").replace("{}", &format!("{here:.2}")));
     }
     match offered.version {
         FineDetailVersion::Full => tr.t("The most detail."),
@@ -140,6 +139,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_one_byte_shortfall_stays_visible_in_the_version_picker() {
+        let mut full = needs(15, 14, false);
+        full.memory_here = Some(full.memory - 1);
+        let offer = Offered { version: FineDetailVersion::Full, needs: Some(&full), installed: false };
+        let text = about(&Tr::english(), &offer);
+        assert!(text.contains("15 GiB") && text.contains("14.99 GiB"), "{text}");
+    }
+
     /// With enough memory either version can be chosen; with too little for the full one it stays in view, says why, and
     /// a click on it chooses nothing.
     #[test]
@@ -156,7 +164,7 @@ mod tests {
         click(&mut fixture, "Full");
         assert_eq!(picked.get(), FineDetailVersion::Light);
         let texts: Vec<String> = fixture.texts().iter().map(|t| t.text.clone()).collect();
-        assert!(texts.iter().any(|t| t.contains("16 GB") && t.contains("8 GB")), "it says what is missing: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("16 GiB") && t.contains("8.00 GiB")), "it says what is missing: {texts:?}");
         assert_eq!(texts.iter().filter(|t| *t == "Recommended").count(), 1, "{texts:?}");
     }
 }

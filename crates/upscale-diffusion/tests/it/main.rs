@@ -10,13 +10,14 @@ use craft_ai_engine::LoadedModel;
 use craft_ai_engine::RunContext;
 use craft_ai_engine::testing::check_runner_paced;
 use repixel_upscale_diffusion::{
-    CONFIG_FILE, CREATIVITY_PARAM, DiffusionRunner, LoadedDiffusion, QUANTIZED_FILE, TRANSFORMER_FILE, TransformerEngine, Turns, VAE_FILE, Version, bicubic,
-    graphics_card, graphics_card_answers, quantize_transformer,
+    CONFIG_FILE, CREATIVITY_PARAM, DiffusionRunner, LoadedDiffusion, QUANTIZED_FILE, TRANSFORMER_FILE, TransformerEngine, Turns, VAE_FILE, Version,
+    apple_vulkan, bicubic, graphics_card, graphics_card_answers, linux_adapter, quantize_transformer,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod gpu;
 mod klein;
 mod lost;
 
@@ -24,11 +25,7 @@ mod lost;
 /// (GitHub's Linux and Windows runners have one), is skipped: the app does not run Fine detail on it either (on a PC it
 /// is refused as "no graphics card answered"), and on GitHub's Windows runner it failed under these tests' kernels.
 fn gpu() -> bool {
-    let answers = graphics_card().is_some() && graphics_card_answers();
-    if !answers {
-        eprintln!("skipped: no hardware graphics card answered");
-    }
-    answers
+    gpu::available(false)
 }
 
 /// Whether Candle reaches the graphics card: through Metal, on a Mac only.
@@ -310,6 +307,7 @@ fn the_tile_size_sets_the_scale_and_other_tiles_and_strengths_are_refused() {
         let Payload::Inline { data, .. } = &out[0].payload else { panic!("an inline picture") };
         assert_eq!(decode(data).unwrap().dimensions(), (64, 64), "a {side}-px tile comes back at the model's tile");
     }
+    assert_eq!(model.upscale_rgb(&[], u32::MAX, 4).unwrap_err().kind, ErrorKind::InvalidRequest);
     let mut refused = |r: Request| model.run(&r, &RunContext::detached()).map(|_| ()).unwrap_err().kind;
     let capability = CapabilityId::parse("image.upscale").unwrap();
     let oblong = Request::new(capability).with_input(InputRole::Source, Payload::inline("image/png", png(scene(32)[..16 * 32 * 3].to_vec(), 32, 16)).unwrap());
@@ -497,6 +495,16 @@ fn a_light_layout_that_does_not_fit_is_refused() {
         std::fs::write(&file, serde_json::to_vec(&wrong).unwrap()).unwrap();
         assert_eq!(LoadedDiffusion::load(&weights).err().unwrap_or_else(|| panic!("{why}: refused")).kind, ErrorKind::Unsupported, "{why}");
     }
+    let mut oversized = config.clone();
+    let heads = usize::MAX / 3 / 32 + 1;
+    oversized["model_dim"] = (heads * 32).into();
+    oversized["flash_layout"][0][0] = heads.into();
+    std::fs::write(&file, oversized.to_string()).unwrap();
+    let packed = dir.path().join(Version::Light.quantized_file());
+    quantize_transformer(&weights, &packed).unwrap();
+    let error = LoadedDiffusion::load_taking_turns(&packed, true, TransformerEngine::Burn, Turns::On).err().expect("joined projections overflow");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("too wide for its modulation table"));
     let full = DiffusionRunner::new().unwrap();
     assert!(craft_ai_engine::ModelRunner::load(&full, &weights).is_err(), "each version's runner takes its own files");
 }
@@ -513,6 +521,20 @@ fn file_with(header: &str, data: usize) -> Vec<u8> {
 fn damaged_and_hostile_weight_files_are_errors_not_panics() {
     let dir = tempfile::tempdir().unwrap();
     let weights = synthetic(dir.path());
+    let config = dir.path().join(CONFIG_FILE);
+    let original = std::fs::read(&config).unwrap();
+    let mut dimensions: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let blocks = dimensions["num_visual_blocks"].as_u64().unwrap();
+    for count in [blocks - 1, blocks + 1, u64::MAX] {
+        dimensions["num_visual_blocks"] = count.into();
+        std::fs::write(&config, dimensions.to_string()).unwrap();
+        for engine in [TransformerEngine::Burn, TransformerEngine::Candle] {
+            let error = LoadedDiffusion::load_taking_turns(&weights, true, engine, Turns::Off).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Unsupported);
+            assert!(error.to_string().contains("block count"));
+        }
+    }
+    std::fs::write(&config, original).unwrap();
     let mut huge_header = u64::MAX.to_le_bytes().to_vec();
     huge_header.extend(b"{}");
     let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -534,6 +556,21 @@ fn damaged_and_hostile_weight_files_are_errors_not_panics() {
         std::fs::write(&weights, bytes).unwrap();
         assert!(LoadedDiffusion::load(&weights).is_err(), "{why}");
     }
+
+    let config = dir.path().join(CONFIG_FILE);
+    let mut dimensions: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    let tensor = r#"{"visual_transformer_blocks.0.self_attention.to_query.weight":{"dtype":"U8","shape":[1,1],"data_offsets":[0,1]}}"#;
+    std::fs::write(&weights, file_with(tensor, 1)).unwrap();
+    dimensions["model_dim"] = (usize::MAX - 31).into();
+    std::fs::write(&config, dimensions.to_string()).unwrap();
+    let load = || LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::On);
+    let error = load().err().expect("model width overflows the modulation table");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("too wide for its modulation table"));
+
+    dimensions["axes_dims"] = serde_json::json!([usize::MAX - 1, 2, 2]);
+    std::fs::write(&config, dimensions.to_string()).unwrap();
+    assert!(load().err().unwrap().to_string().contains("rotary axes"));
 }
 
 #[test]
@@ -564,8 +601,49 @@ fn the_8_bit_file_gives_what_quantizing_as_it_is_read_gives() {
     }
     let tile = scene(16);
     let from_publisher = LoadedDiffusion::load(&publisher).unwrap().upscale_rgb(&tile, 16, 4).unwrap();
-    let from_q8 = LoadedDiffusion::load(&q8).unwrap().upscale_rgb(&tile, 16, 4).unwrap();
+    let model = LoadedDiffusion::load(&q8).unwrap();
+    let from_q8 = model.upscale_rgb(&tile, 16, 4).unwrap();
+    if repixel_upscale_diffusion::linux_shared_gpu() {
+        assert_eq!(model.upscale_rgb(&tile, 16, 4).unwrap(), from_q8, "a second tile must reread the same packed blocks");
+    }
     assert_eq!(from_q8, from_publisher, "the same 8-bit weights either way");
+}
+
+#[test]
+fn packed_blocks_are_checked_before_use_and_read_on_demand() {
+    check_packed_blocks(Version::Full, synthetic);
+    check_packed_blocks(Version::Light, |dir| synthetic_light(dir, 8));
+}
+
+fn check_packed_blocks(version: Version, make: fn(&Path) -> PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let q8 = dir.path().join(version.quantized_file());
+    quantize_transformer(&make(dir.path()), &q8).unwrap();
+    let load = || LoadedDiffusion::load_taking_turns(&q8, true, TransformerEngine::Burn, Turns::On);
+    let mut file = std::fs::read(&q8).unwrap();
+    let key = b"visual_transformer_blocks.1.self_attention.key_norm.weight";
+    let offset = file.windows(key.len()).position(|bytes| bytes == key).unwrap();
+    file[offset] = b'x';
+    std::fs::write(&q8, &file).unwrap();
+    let error = load().err().expect("missing tensor in the second block");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("key_norm.weight"));
+
+    if !gpu() || !repixel_upscale_diffusion::linux_shared_gpu() {
+        return;
+    }
+    file[offset] = key[0];
+    std::fs::write(&q8, file).unwrap();
+    let model = load().unwrap();
+    let resident = LoadedDiffusion::load_taking_turns(&q8, true, TransformerEngine::Burn, Turns::Off).unwrap();
+    let tile = scene(16);
+    assert_eq!(model.upscale_rgb(&tile, 16, 4).unwrap(), resident.upscale_rgb(&tile, 16, 4).unwrap());
+    drop(resident);
+    // A cached model would still finish the tile after its file was truncated.
+    std::fs::File::create(&q8).unwrap();
+    let error = model.upscale_rgb(&scene(16), 16, 4).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("could not be read"));
 }
 
 #[test]
@@ -652,4 +730,28 @@ fn matches_the_publishers_pipeline(version: Version, prefix: &str) {
             assert!(db >= bar, "{version:?}, {engine:?}: x{scale} at strength {level}: {db:.2} dB");
         }
     }
+}
+
+/// Exercise the same loader and retry path the desktop app uses.
+#[test]
+fn the_installed_runner_matches_the_publisher_on_a_real_tile() {
+    use craft_ai_engine::ModelRunner;
+    let Some(weights) = real_model(Version::Full) else { return };
+    if !gpu() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let mut model = DiffusionRunner::new().unwrap().load(&weights).unwrap();
+    let loaded = start.elapsed();
+    let out = model.run(&request(256, Some(4.into())), &RunContext::detached()).unwrap();
+    let elapsed = start.elapsed();
+    let Payload::Inline { data, .. } = &out[0].payload else { panic!("an inline picture") };
+    let image = decode(data).unwrap();
+    assert_eq!(image.dimensions(), (1024, 1024));
+    let ours = image.convert(ChannelLayout::Rgb, craft::image_codecs::SampleType::U8).into_data();
+    let reference = decode(include_bytes!("reference/x4-c4.png")).unwrap();
+    let theirs = reference.convert(ChannelLayout::Rgb, craft::image_codecs::SampleType::U8).into_data();
+    let db = psnr(&crop(&ours, 128, 128, 256), &theirs);
+    eprintln!("Load {loaded:?}, tile {:?}, {db:.2} dB from the publisher", elapsed - loaded);
+    assert!(db >= MIN_PSNR_F32);
 }

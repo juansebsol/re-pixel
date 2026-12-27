@@ -37,7 +37,7 @@ pub use feature::{
 pub use feature::{DUST_LABEL, FINE_DETAIL_LABEL, FINE_DETAIL_LIGHT_REVISION, FINE_DETAIL_Q8_BYTES, FINE_DETAIL_REVISION, dust_feature, fine_detail_feature};
 pub use folder::{InstalledElsewhere, ModelsFolder};
 pub use repixel_core::{FineDetailVersion, UpscaleModel};
-pub use room::{FINE_DETAIL_LIGHT_MIN_PC_MEMORY, FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard, computer_memory};
+pub use room::{FINE_DETAIL_LIGHT_MIN_PC_MEMORY, FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard, computer_memory, reported_gib};
 pub use tile::{TileJob, TilePoll};
 
 pub use craft_ai_client::RoleStatus;
@@ -329,6 +329,17 @@ impl Inference {
         }
     }
 
+    /// Check dedicated VRAM once per run. Shared GPUs use system memory.
+    pub fn before_run(&self, model: UpscaleModel) -> Result<(), String> {
+        if model.is_fine_detail()
+            && room::System::here() == room::System::LinuxDedicated
+            && let Some(card) = card::this_card()
+        {
+            return room::fine_detail_run_fits(&card.name, card::available_now());
+        }
+        Ok(())
+    }
+
     /// Whether `model` can run now, as the shared client resolves its tool. Fine detail is unavailable where this
     /// computer does not meet its requirements, whatever the shared store holds ([`room`]).
     pub fn status(&self, model: UpscaleModel) -> UpscaleStatus {
@@ -466,8 +477,7 @@ impl Inference {
     }
 
     /// The version Fine detail runs before anyone chooses one: the full one where it is installed and this computer has the
-    /// memory for it, or else the light one where that is installed; with neither, the one for this computer's memory. Opens
-    /// no graphics card, so it is quick.
+    /// memory for it, or else the light one where that is installed; with neither, the one for this computer's memory.
     pub fn fine_detail_version(&self) -> FineDetailVersion {
         let recommended = recommended_fine_detail();
         let installed = |v: &FineDetailVersion| self.running_file(self.role(v.model())).is_some();
@@ -676,12 +686,6 @@ impl Inference {
         self.devices_for(UpscaleModel::General)
     }
 
-    /// Whether installs make the graphics-card route RePixel's choice: where it was measured (macOS) and a card
-    /// answers now. Elsewhere it is registered as a choice but not preferred until it is measured there.
-    fn prefers_gpu() -> bool {
-        cfg!(target_os = "macos") && repixel_upscale_burn::graphics_card_answers()
-    }
-
     /// How many pixels of real context a tile needs around the part it keeps, so tiles join without seams.
     pub fn tile_context(&self) -> u32 {
         repixel_upscale_candle::RECEPTIVE_RADIUS
@@ -820,8 +824,8 @@ impl Inference {
         let feature = feature.map_err(install)?;
         // Both routes read the same file. The preferred one is registered first, so it is the one bound when the tool
         // had no choice yet.
-        let gpu = Inference::prefers_gpu();
         let card = repixel_upscale_burn::graphics_card_answers();
+        let gpu = room::System::here().prefers_gpu(card);
         let mut engines = vec![repixel_upscale_candle::ENGINE];
         if card {
             engines.insert(usize::from(!gpu), repixel_upscale_burn::ENGINE);
@@ -1000,7 +1004,7 @@ impl Inference {
 
 /// The version of Fine detail for this computer: the light one where its memory is enough for that one only.
 pub fn recommended_fine_detail() -> FineDetailVersion {
-    room::recommended(&room::Computer::by_memory())
+    room::recommended_here()
 }
 
 /// Why `model` cannot run on this computer whatever is installed: Fine detail where this computer does not meet its

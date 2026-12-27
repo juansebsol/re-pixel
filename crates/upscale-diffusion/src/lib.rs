@@ -14,7 +14,7 @@
 //!   graphics cards Candle cannot use; Macs keep Candle, which is a little faster there. Off the Mac the transformer
 //!   takes turns with the VAE on the card ([`Turns`]): it goes to the card a block at a time, and the VAE makes its
 //!   large layers in strips, so a card with 4 GB of its own is enough. Its activations are f32 there, since WGSL has no
-//!   bf16 ([`LoadedDiffusion::computes_in_bf16`]). RePixel offers the model on Windows PCs whose card has that much
+//!   bf16 ([`LoadedDiffusion::computes_in_bf16`]). RePixel checks dedicated VRAM on Windows and Linux, and system RAM on shared Linux GPUs
 //!   (repixel-inference). `REPIXEL_FINE_DETAIL_ENGINE=burn` or `candle` picks an engine, for comparing them.
 //! - The publisher's lighter version of the model ([`Version::Light`]) runs the same way from its own transformer file
 //!   and the same VAE, with half the weights in memory.
@@ -34,6 +34,9 @@
 
 mod config;
 mod gguf;
+#[cfg(test)]
+#[path = "../tests/it/gpu.rs"]
+mod gpu;
 mod klein;
 mod neighborhood;
 mod pieces;
@@ -53,7 +56,10 @@ pub use klein::{
 };
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
-pub use runner::{DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers};
+pub use runner::{
+    DiffusionRunner, GpuBuffer, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, apple_vulkan, graphics_card, graphics_card_answers, linux_adapter,
+    linux_buffer, linux_shared_gpu,
+};
 pub use version::Version;
 pub use weights::WeightsError;
 
@@ -100,6 +106,7 @@ impl From<candle_core::Error> for LoadError {
 #[derive(Debug)]
 pub(crate) enum Fault {
     Cancelled,
+    Load(LoadError),
     Failed(String),
 }
 

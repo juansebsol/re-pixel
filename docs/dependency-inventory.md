@@ -55,7 +55,7 @@ others, in file and folder names) draw with the fonts installed on the computer.
 | `thiserror` | MIT OR Apache-2.0 | core, engine, inference | Error types |
 | `clap` (derive) | MIT OR Apache-2.0 | CLI | Arguments |
 | `proptest` (dev) | MIT OR Apache-2.0 | core | Property tests for overflow and validation |
-| `tempfile` (dev) | MIT OR Apache-2.0 | image-io, engine, inference, CLI, UI tests | Isolated stores and generated fixtures |
+| `tempfile` | MIT OR Apache-2.0 | inference, image-io, engine, CLI, UI tests | Temporary model copies, isolated stores and generated fixtures |
 | `eframe` 0.37 (default features off; the egui fork through `[patch]`) | MIT OR Apache-2.0 | ui-egui | Opens the window with RePixel's icon, as the Craft apps do (already in the graph through the framework) |
 | `raw-window-handle` 0.6 | MIT OR Apache-2.0 OR Zlib | ui-egui | Names the "no parent window" type craft-dialogs' `pump` takes (already in the graph through craft-dialogs) |
 | `sys-locale` 0.3 | MIT OR Apache-2.0 | ui-egui | The languages the user reads, which pick the shapes of the characters Chinese, Japanese and Korean share (already in the graph through craft-i18n) |

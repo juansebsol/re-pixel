@@ -22,7 +22,7 @@ use crate::gguf::{Gguf, Q4_BLOCK, Q4_BLOCK_BYTES, Stored, bf16};
 use crate::pieces::by_tokens;
 use crate::runner::{read, sync};
 use crate::weights::WeightsError;
-use crate::{Fault, Turns};
+use crate::{Fault, LoadError, Turns};
 use burn::prelude::*;
 use burn::tensor::activation::silu;
 use burn::tensor::module::attention;
@@ -120,7 +120,7 @@ fn matrix(data: &TensorData, device: &Device) -> Tensor<2> {
 }
 
 impl HostBlock {
-    fn upload(&self, device: &Device) -> CardBlock {
+    fn upload(&self, device: &Device) -> Result<CardBlock, LoadError> {
         let row = |data: &TensorData| Tensor::<1>::from_data(data.clone(), device);
         let block = match self {
             Block::Double(streams) => Block::Double(Box::new(streams.each_ref().map(|s| Stream {
@@ -139,27 +139,34 @@ impl HostBlock {
                 narrow: matrix(narrow, device),
             },
         };
-        let _ = device.sync();
-        block
+        device.sync().map_err(|e| LoadError::Card(format!("uploading a block: {e:?}")))?;
+        Ok(block)
     }
 }
 
-/// Burn's form of a Q4_0 weight: signed 4-bit values, eight to a word, with one f16 scale per 32 along each row.
-fn scheme() -> QuantScheme {
-    QuantScheme::default().with_value(QuantValue::Q4F).per_block([Q4_BLOCK as u8], ScaleDtype::F16)
+/// Burn's form of a Q4_0 weight: signed 4-bit values, eight to a word, with one scale per 32 along each row.
+fn scheme(half: bool) -> QuantScheme {
+    QuantScheme::default().with_value(QuantValue::Q4F).per_block([Q4_BLOCK as u8], if half { ScaleDtype::F16 } else { ScaleDtype::F32 })
 }
 
 /// Q4_0 blocks in Burn's order: every value first, in order from the low bits up, then every scale. The file keeps a
 /// value as itself plus 8, which in 4 bits is the signed value with its top bit turned over.
-fn repack(blocks: &[u8]) -> Vec<u8> {
+fn repack(blocks: &[u8], half: bool) -> Vec<u8> {
     let blocks = blocks.as_chunks::<Q4_BLOCK_BYTES>().0;
-    let mut packed = Vec::with_capacity(blocks.len() * Q4_BLOCK_BYTES);
+    let mut packed = Vec::with_capacity(blocks.len() * (Q4_BLOCK_BYTES + if half { 0 } else { 2 }));
     for [_, _, values @ ..] in blocks {
         let pairs = values.as_chunks::<2>().0;
         packed.extend(pairs.iter().map(|[a, b]| ((a & 15) | (b << 4)) ^ 0x88));
         packed.extend(pairs.iter().map(|[a, b]| ((a >> 4) | (b & 0xf0)) ^ 0x88));
     }
-    packed.extend(blocks.iter().flat_map(|[low, high, ..]| [*low, *high]));
+    for [low, high, ..] in blocks {
+        let bytes = [*low, *high];
+        if half {
+            packed.extend(bytes);
+        } else {
+            packed.extend(burn::tensor::f16::from_le_bytes(bytes).to_f32().to_le_bytes());
+        }
+    }
     packed
 }
 
@@ -167,6 +174,7 @@ fn repack(blocks: &[u8]) -> Vec<u8> {
 struct Reader<'a> {
     file: &'a mut Gguf,
     shape: Shape,
+    half: bool,
 }
 
 impl Reader<'_> {
@@ -178,14 +186,14 @@ impl Reader<'_> {
     /// The matrix `name`, `[out, input]`.
     fn matrix(&mut self, name: &str, out: usize, input: usize) -> Result<TensorData, WeightsError> {
         let (stored, bytes) = self.file.bytes(name, &[out, input])?;
-        part(name, stored, &bytes, [out, input])
+        part(self.half, name, stored, &bytes, [out, input])
     }
 
     /// The matrix `name`, `[out.0 + out.1, input]`, as two that share its input.
     fn two_matrices(&mut self, name: &str, out: (usize, usize), input: usize) -> Result<(TensorData, TensorData), WeightsError> {
         let (stored, bytes) = self.file.bytes(name, &[out.0 + out.1, input])?;
         let (first, second) = bytes.split_at(bytes.len() / (out.0 + out.1).max(1) * out.0);
-        Ok((part(name, stored, first, [out.0, input])?, part(name, stored, second, [out.1, input])?))
+        Ok((part(self.half, name, stored, first, [out.0, input])?, part(self.half, name, stored, second, [out.1, input])?))
     }
 
     fn stream(&mut self, block: usize, stream: &str) -> Result<Stream<TensorData, TensorData>, WeightsError> {
@@ -219,9 +227,9 @@ impl Reader<'_> {
 }
 
 /// A matrix, or rows of one, from the file's bytes: 4-bit as it is, anything else in f32.
-fn part(name: &str, stored: Stored, bytes: &[u8], shape: [usize; 2]) -> Result<TensorData, WeightsError> {
+fn part(half: bool, name: &str, stored: Stored, bytes: &[u8], shape: [usize; 2]) -> Result<TensorData, WeightsError> {
     Ok(match stored {
-        Stored::Q4_0 => TensorData::try_from_bytes_vec(repack(bytes), shape, DType::QFloat(scheme()))
+        Stored::Q4_0 => TensorData::try_from_bytes_vec(repack(bytes, half), shape, DType::QFloat(scheme(half)))
             .map_err(|_| WeightsError::Config(format!("{name} is not whole 4-bit blocks")))?,
         Stored::Bf16 => TensorData::new(bf16(bytes), shape),
         Stored::F32 => TensorData::new(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<f32>>(), shape),
@@ -347,20 +355,21 @@ fn angles(head: usize, text: usize, grid: usize) -> Vec<f32> {
 impl Network {
     /// Reads the network from `file` for `job`, its blocks on `device` or waiting in the processor's memory as `turns`
     /// says.
-    pub(crate) fn load(file: &mut Gguf, job: &Job<'_>, device: &Device, turns: Turns) -> Result<Network, WeightsError> {
+    pub(crate) fn load(file: &mut Gguf, job: &Job<'_>, device: &Device, turns: Turns) -> Result<Network, LoadError> {
         let shape = Shape::read(file)?;
         let Shape { width, head, patch, .. } = shape;
         let numbers = job.texts[0].len();
         if numbers == 0 || !numbers.is_multiple_of(width) || job.texts.iter().any(|t| t.len() != numbers) {
-            return Err(WeightsError::Config(format!("a width of {width}, which is not the instructions'")));
+            return Err(WeightsError::Config(format!("a width of {width}, which is not the instructions'")).into());
         }
         let text = numbers / width;
         let steps = steps(file, width, job.noise)?;
-        let mut reader = Reader { file, shape };
+        let half = device.supports_dtype(FloatDType::F16);
+        let mut reader = Reader { file, shape, half };
         let (image_in, image_out) = (reader.matrix("img_in.weight", width, patch)?, reader.matrix("final_layer.linear.weight", patch, width)?);
         // On the card, each block's weights reach it before the next is read, so the processor holds one at a time.
         let blocks = match turns {
-            Turns::Off => Blocks::Card((0..shape.blocks()).map(|i| Ok(reader.block(i)?.upload(device))).collect::<Result<_, WeightsError>>()?),
+            Turns::Off => Blocks::Card((0..shape.blocks()).map(|i| reader.block(i)?.upload(device)).collect::<Result<_, LoadError>>()?),
             Turns::On => Blocks::Host((0..shape.blocks()).map(|i| reader.block(i)).collect::<Result<_, _>>()?),
         };
         let angles = angles(head, text, job.grid);
@@ -377,11 +386,11 @@ impl Network {
             cos: turned(f32::cos),
             sin: turned(f32::sin),
             grid: job.grid,
-            half: if device.supports_dtype(FloatDType::F16) { FloatDType::F16 } else { FloatDType::F32 },
+            half: if half { FloatDType::F16 } else { FloatDType::F32 },
             at_once: (turns == Turns::On).then_some(TOKENS_AT_ONCE),
             device: device.clone(),
         };
-        let _ = device.sync();
+        device.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
         Ok(network)
     }
 
@@ -510,10 +519,10 @@ impl Network {
         if noisy.len() != squares * patch || source.len() != noisy.len() {
             return Err(unfit());
         }
-        let card = |b: &HostBlock| b.upload(&self.device);
+        let card = |b: &HostBlock| b.upload(&self.device).map_err(|e| Fault::Failed(e.to_string()));
         // Nothing is uploaded once the step has queued work: the first block goes to the card before the tokens do.
         let first = match &self.blocks {
-            Blocks::Host(blocks) => blocks.first().map(card),
+            Blocks::Host(blocks) => blocks.first().map(card).transpose()?,
             Blocks::Card(_) => None,
         };
         let on_card = CardStep {
@@ -522,7 +531,7 @@ impl Network {
             last: rows(&step.last, width, &self.device),
         };
         let tokens = Tensor::<2>::from_data(TensorData::new([noisy, source].concat(), [2 * squares, patch]), &self.device);
-        let _ = self.device.sync();
+        self.device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
         let mut state = State { pictures: tokens.matmul(self.image_in.clone()), words: text.clone(), joined: None };
         let after = |block: &CardBlock, state: State, done: usize| -> Result<State, Fault> {
             if stop() {
@@ -540,8 +549,8 @@ impl Network {
                 }
             }
             Blocks::Host(blocks) => {
-                for (i, block) in first.into_iter().chain(blocks.iter().skip(1).map(card)).enumerate() {
-                    state = after(&block, state, i + 1)?;
+                for (i, block) in first.into_iter().map(Ok).chain(blocks.iter().skip(1).map(card)).enumerate() {
+                    state = after(&block?, state, i + 1)?;
                 }
             }
         }
@@ -571,9 +580,8 @@ mod tests {
 
     #[test]
     fn a_q4_0_block_reaches_burn_with_its_values_and_scale() {
-        // The scales are f16, which some cards' shaders do not have (the software card of GitHub's Windows runners).
-        if !crate::graphics_card_answers() || !Device::default().supports_dtype(FloatDType::F16) {
-            eprintln!("skipped: no graphics card with f16 answered");
+        if !crate::gpu::available(true) {
+            eprintln!("skipped: no graphics card answered");
             return;
         }
         // Two blocks: value i of the first is (i mod 16) − 8 at scale 0.5, and the second counts down at −2.
@@ -582,7 +590,7 @@ mod tests {
         blocks.extend(nibbles(&|i| i % 16));
         blocks.extend(burn::tensor::f16::from_f32(-2.0).to_le_bytes());
         blocks.extend(nibbles(&|i| 15 - i / 2));
-        let data = part("a", Stored::Q4_0, &blocks, [2, 32]).unwrap();
+        let data = part(Device::default().supports_dtype(FloatDType::F16), "a", Stored::Q4_0, &blocks, [2, 32]).unwrap();
         let got = Tensor::<2>::from_data(data, &Device::default()).dequantize().into_data().try_into_vec::<f32>().unwrap();
         let want: Vec<f32> = (0..32).map(|i| ((i % 16) as f32 - 8.0) * 0.5).chain((0..32).map(|i| ((15 - i / 2) as f32 - 8.0) * -2.0)).collect();
         assert_eq!(got, want);

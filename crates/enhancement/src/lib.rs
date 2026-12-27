@@ -125,6 +125,11 @@ pub trait TileRunner: Send + Sync {
         let _ = options;
         self.start(rgb, w, h)
     }
+
+    /// Check resources that can change between choosing a model and starting its first tile.
+    fn before_run(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What one job asks of every tile it runs.
@@ -152,6 +157,10 @@ impl<'a> WithOptions<'a> {
 impl TileRunner for WithOptions<'_> {
     fn ready(&self) -> Result<String, String> {
         self.runner.ready()
+    }
+
+    fn before_run(&self) -> Result<(), String> {
+        self.runner.before_run()
     }
 
     fn context(&self) -> u32 {
@@ -359,6 +368,10 @@ impl TileRunner for ModelTiles {
         }
     }
 
+    fn before_run(&self) -> Result<(), String> {
+        self.inference.before_run(self.model)
+    }
+
     fn context(&self) -> u32 {
         self.inference.tiling(self.model).context
     }
@@ -419,6 +432,10 @@ struct AtScale<'a> {
 impl TileRunner for AtScale<'_> {
     fn ready(&self) -> Result<String, String> {
         self.runner.ready()
+    }
+
+    fn before_run(&self) -> Result<(), String> {
+        self.runner.before_run()
     }
 
     fn context(&self) -> u32 {
@@ -550,6 +567,8 @@ pub fn upscale(
     let at = AtScale { runner, scale };
     let runner: &dyn TileRunner = &at;
     let total = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
+    // Asked last, just before the first tile: what it reads (free graphics-card memory) is the state now.
+    runner.before_run().map_err(EnhanceError::NotReady)?;
     let mut counter = Counter { done: 0, total, report: progress };
     (counter.report)(0, total);
     let mut current: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();

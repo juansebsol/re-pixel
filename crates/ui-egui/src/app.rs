@@ -182,7 +182,7 @@ pub(crate) struct ExportWindow {
 }
 
 /// Whether each model can run, as the engine reports it.
-struct ModelStatuses {
+pub(crate) struct ModelStatuses {
     models: BTreeMap<UpscaleModel, Availability>,
     faces: Availability,
     denoise: bool,
@@ -190,7 +190,7 @@ struct ModelStatuses {
     dust: Availability,
 }
 
-fn model_statuses(engine: &mut Engine) -> ModelStatuses {
+pub(crate) fn model_statuses(engine: &mut Engine) -> ModelStatuses {
     let reason = match engine.execute(Command::ModelsStatus) {
         Ok(Outcome::ModelsStatus { models, faces, denoise, compression, dust }) => return ModelStatuses { models, faces, denoise, compression, dust },
         Ok(_) => String::new(),
@@ -205,7 +205,12 @@ impl RePixelApp {
     /// An app over `engine` with settings in memory and no host services: no dialogs, menus or background
     /// decoding (tests).
     pub fn new(mut engine: Engine, tr: Tr) -> Self {
-        let ModelStatuses { models, faces, denoise, compression, dust } = model_statuses(&mut engine);
+        let statuses = model_statuses(&mut engine);
+        Self::with_models(engine, tr, statuses)
+    }
+
+    fn with_models(engine: Engine, tr: Tr, statuses: ModelStatuses) -> Self {
+        let ModelStatuses { models, faces, denoise, compression, dust } = statuses;
         let (settings, _) = SettingsStore::open(Location::Memory);
         let mut env = RootEnv::default();
         if let Ok(theme) = ThemeId::parse(THEME) {
@@ -247,10 +252,13 @@ impl RePixelApp {
         };
         let others = [DownloadModel::Compression, DownloadModel::Dust, DownloadModel::Faces];
         for model in UpscaleModel::EVERY.map(DownloadModel::upscaler).into_iter().chain(others) {
-            if let Ok(Outcome::Terms { bytes, needs, .. }) = app.engine.execute(Command::ModelsTerms { model }) {
+            if let Some(bytes) = model.download_bytes() {
                 app.download_bytes.push((model, bytes));
-                app.fine_detail_choice &= model.fine_detail_version().is_none() || !needs.is_some_and(|n| n.short_of_memory);
             }
+        }
+        // Full has the higher RAM requirement. Only offer switching when it fits.
+        if let Ok(Outcome::Terms { needs: Some(needs), .. }) = app.engine.execute(Command::ModelsTerms { model: DownloadModel::FineDetail }) {
+            app.fine_detail_choice = !needs.short_of_memory;
         }
         app.apply_settings(true);
         app
@@ -404,6 +412,11 @@ impl RePixelApp {
     /// Opens `model`'s download window: what the model is, what is fetched and on what terms. The download starts when
     /// the person confirms it there. Fine detail's window offers both its versions, `model` first shown.
     pub(crate) fn open_download(&mut self, model: DownloadModel) {
+        // A full disk disables Download before installation gets a chance to recover space.
+        let recover = Command::ModelsRecoverImports { model };
+        if self.engine.check(&recover).is_ok() {
+            self.dispatch(recover);
+        }
         let models = match model.fine_detail_version() {
             Some(_) => FineDetailVersion::ALL.map(|v| DownloadModel::upscaler(v.model())).to_vec(),
             None => vec![model],
@@ -1128,9 +1141,11 @@ impl RePixelApp {
                         );
                         let _ = Checkbox::new(Bind::bound(&mut window.risk_accepted)).label(label).show(ui);
                     } else if let Some(refusal) = &needs.refusal {
-                        let (first, rest, full_disk) = problems(&tr, needs, refusal);
-                        let mut notice = Notice::new(Tone::Bad, first).lines(rest);
-                        if full_disk {
+                        // The resource rows can show several shortages. Keep the driver's specific reason too.
+                        let mut notice = Notice::new(Tone::Bad, refusal.clone());
+                        if let Some(free) = needs.disk_free.filter(|free| *free < needs.disk) {
+                            let extra = size_text(needs.disk - free);
+                            notice = notice.lines(vec![tr.t("Free up {}, or keep models on another drive.").replace("{}", &extra)]);
                             notice = notice.action(NoticeAction::new(tr.t("Choose Folder\u{2026}")));
                         }
                         if notice.show(ui).action.is_some() {
@@ -1214,7 +1229,7 @@ impl RePixelApp {
 }
 
 /// Memory as it is sold, in whole gigabytes to the nearest: Windows shows a 16 GB PC a little less.
-pub(crate) fn whole_gb(bytes: u64) -> u64 {
+fn whole_gb(bytes: u64) -> u64 {
     bytes.saturating_add(512 << 20) >> 30
 }
 
@@ -1358,17 +1373,18 @@ fn overview(ui: &mut Ui, tr: &Tr, offer: &Offer) {
             check_row(ui, icon, tr.t("Graphics card"), Some(tr.t("Needs {} GB of its own").replace("{}", &wanted.to_string())), tag);
         }
         let wanted = needs.memory >> 30;
-        let (icon, memory) = match needs.memory_here {
+        let (icon, memory) = match needs.reported_memory_gib() {
             Some(here) => {
-                let short = whole_gb(here) < wanted;
-                let words = if short && refused { tr.t("only {} GB") } else { tr.t("{} GB") };
+                let short = needs.short_of_memory;
+                let words = if short && refused { tr.t("only {} GiB") } else { tr.t("{} GiB") };
                 let (icon, tone) = mark(short);
-                (icon, Some((format!("{this}: {}", words.replace("{}", &whole_gb(here).to_string())), tone)))
+                let shown = format!("{here:.2}");
+                (icon, Some((format!("{this}: {}", words.replace("{}", &shown)), tone)))
             }
             None => ("info", None),
         };
         Divider::horizontal().show(ui);
-        check_row(ui, icon, tr.t("Memory"), Some(tr.t("Needs {} GB").replace("{}", &wanted.to_string())), memory);
+        check_row(ui, icon, tr.t("Memory"), Some(tr.t("Needs {} GiB reported").replace("{}", &wanted.to_string())), memory);
         if let Some(tile) = needs.seconds_per_tile {
             let speed = tr.t("About {} per 1024-pixel square").replace("{}", &crate::panels::duration_text(tr, tile));
             let mut on = match (offer.model, cfg!(target_os = "macos")) {
@@ -1426,26 +1442,6 @@ fn model_details(ui: &mut Ui, tr: &Tr, facts: &repixel_engine::ModelFacts, files
             summary_row(ui, tr.t("Training data"), tr.t(training), None);
         }
     });
-}
-
-/// Why a large model cannot be installed here, for the window's one notice: the first reason, the others, and whether
-/// the disk is the one that is short (which another models folder fixes). Reasons the figures show are said briefly;
-/// any other is the engine's own sentence.
-fn problems(tr: &Tr, needs: &repixel_engine::Needs, refusal: &str) -> (String, Vec<String>, bool) {
-    let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
-    let mut reasons = Vec::new();
-    let full_disk = needs.disk_free.is_some_and(|free| free < needs.disk);
-    if let Some(free) = needs.disk_free.filter(|_| full_disk) {
-        reasons.push(tr.t("Not enough disk space. Free up {}, or keep models on another drive.").replace("{}", &gb(needs.disk - free)));
-    }
-    if needs.card_memory.zip(needs.card_memory_here).is_some_and(|(wanted, here)| whole_gb(here) < wanted >> 30) {
-        reasons.push(tr.t("This graphics card has too little memory of its own."));
-    }
-    if needs.memory_here.is_some_and(|here| whole_gb(here) < needs.memory >> 30) {
-        reasons.push(tr.t("This computer has too little memory."));
-    }
-    let first = if reasons.is_empty() { refusal.to_owned() } else { reasons.remove(0) };
-    (first, reasons, full_disk)
 }
 
 /// A size in decimal units: "8.1 GB", "349 MB", "233 KB".
@@ -1550,8 +1546,8 @@ pub fn run(services: Services, open: Vec<PathBuf>) -> Result<(), String> {
     // The app draws its own title bar (the cube and the name); `REPIXEL_TITLEBAR=system` gives the system's back.
     let frame = policy::decide_for(Prefix::new("REPIXEL"), policy::Backend::from_env(), policy::TitleBarPref::Integrated);
     let spec = AppSpec::new(APP_ID, "RePixel", Defaults::new(WINDOW, WINDOW_MIN)).placement(Arc::new(Mutex::new(placement))).frame(frame);
-    crate::start::run(spec, move |ctx: &Context| {
-        let mut app = RePixelApp::new(Engine::new(services), tr).with_settings(settings).with_host(ctx).with_system_menus(ctx);
+    crate::start::run(spec, services, open, move |ctx: &Context, engine, statuses, open| {
+        let mut app = RePixelApp::with_models(engine, tr, statuses).with_settings(settings).with_host(ctx).with_system_menus(ctx);
         if !open.is_empty() {
             app.open_dropped(open);
         }
