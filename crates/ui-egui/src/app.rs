@@ -412,6 +412,11 @@ impl RePixelApp {
     /// Opens `model`'s download window: what the model is, what is fetched and on what terms. The download starts when
     /// the person confirms it there. Fine detail's window offers both its versions, `model` first shown.
     pub(crate) fn open_download(&mut self, model: DownloadModel) {
+        // A full disk disables Download before installation gets a chance to recover space.
+        let recover = Command::ModelsRecoverImports { model };
+        if self.engine.check(&recover).is_ok() {
+            self.dispatch(recover);
+        }
         let models = match model.fine_detail_version() {
             Some(_) => FineDetailVersion::ALL.map(|v| DownloadModel::upscaler(v.model())).to_vec(),
             None => vec![model],

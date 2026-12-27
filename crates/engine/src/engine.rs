@@ -174,7 +174,7 @@ impl Engine {
             Command::EnhanceRunAll { .. } if self.services.upscalers.is_empty() && self.services.dust.is_none() && self.services.colorize.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_UPSCALER });
             }
-            Command::ModelsDownload { .. } | Command::ModelsInstallFiles { .. } if self.services.inference.is_none() => {
+            Command::ModelsDownload { .. } | Command::ModelsInstallFiles { .. } | Command::ModelsRecoverImports { .. } if self.services.inference.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_AI });
             }
             Command::ExportRun { id, .. } => {
@@ -298,6 +298,11 @@ impl Engine {
             Command::ModelsInstall { path } => self.install(&path),
             Command::ModelsDownload { model, accept_terms, accept_unread_card } => self.download(model, accept_terms, accept_unread_card),
             Command::ModelsInstallFiles { model, paths, accept_terms } => self.install_files(model, paths, accept_terms),
+            Command::ModelsRecoverImports { model } => {
+                let inference = self.services.inference.as_ref().ok_or(EngineError::Unavailable { command: "models.recover_imports", reason: NO_AI })?;
+                inference.recover_imports(model.what()).map_err(|e| EngineError::NotReady(e.to_string()))?;
+                Ok(Outcome::Done)
+            }
             Command::ModelsTerms { model } => self.terms(model),
             Command::ViewSetComparison { mode } => self.set_comparison(mode),
             Command::ModelsSetPhotoVersion { version } => {
