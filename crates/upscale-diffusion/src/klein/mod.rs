@@ -19,10 +19,9 @@ mod sampler;
 
 use crate::gguf::Gguf;
 use crate::runner::{Lease, card_failed, file_name, graphics_card_answers, guarded, no_card, on_card, tile_in, tile_out};
-use crate::vae::{Layers, Vae};
+use crate::vae::Vae;
 use crate::weights::{Weights, WeightsError};
 use crate::{ENGINE, Turns};
-use burn::prelude::Device;
 use burn::tensor::{FloatDType, f16};
 use craft_ai_core::{AiError, CapabilityId, CapabilitySpec, InputRole, ModelId, ModelInfo, Output, Request};
 use craft_ai_engine::{LoadedModel, ModelRunner, RunContext};
@@ -49,6 +48,15 @@ pub const KLEIN_TILE: u32 = 768;
 /// The latent's channels, and the pixels along a side that one of the network's tokens covers.
 const LATENT: usize = 32;
 const TOKEN_PIXELS: usize = 16;
+
+/// Klein 4B joins the source, noisy tile and instruction. Its gated layer produces two FP32 rows per token.
+pub(crate) const WIDEN_BYTES: u64 = {
+    let grid = KLEIN_TILE as u64 / TOKEN_PIXELS as u64;
+    let tokens = 2 * grid * grid + 512;
+    let hidden = 3 * 3072;
+    tokens * 2 * hidden * size_of::<f32>() as u64
+};
+
 /// Added to the variances the latent is scaled by.
 const VARIANCE_EPS: f32 = 1e-4;
 /// The largest transformer file the runner opens (the published one is 2.5 GB), and the largest VAE (168 MB).
@@ -187,8 +195,9 @@ impl ModelRunner for KleinRunner {
 /// memory, and the transformer with it unless the two take turns.
 fn memory_for(vae: &Path, tile: u32, turns: Turns) -> Option<u64> {
     let held = std::fs::metadata(vae.with_file_name(KLEIN_FILE)).ok()?.len();
-    let vae = std::fs::metadata(vae).ok()?.len() * 3;
-    let pixels = u64::from(tile) * u64::from(tile);
+    let half = crate::runner::half_precision();
+    let held = crate::runner::scaled_bytes(held, 18, 16, half);
+    let (vae, pixels) = crate::runner::decoder_budget(std::fs::metadata(vae).ok()?.len(), u64::from(tile) * u64::from(tile), half);
     Some(match turns {
         Turns::Off => held + vae + pixels * WORKING_BYTES_PER_PIXEL,
         Turns::On => vae + pixels * STRIP_WORKING_BYTES_PER_PIXEL,
@@ -235,18 +244,21 @@ impl LoadedKlein {
         let grid = side / TOKEN_PIXELS;
         let noise = sampler::schedule(grid * grid);
         let stream = Lease::take();
-        let device = Device::default();
+        let device = crate::runner::device();
         let (network, vae) = stream.executes(|| {
             guarded(|| {
                 let texts = [&instructions.remove_dust.tokens, &instructions.colorize.tokens].map(Vec::as_slice);
                 let job = Job { texts, grid, noise: &noise[..sampler::STEPS] };
-                let network = Network::load(&mut file, &job, &device, turns)?;
-                let layers = if turns == Turns::On { Layers::InStrips } else { Layers::Whole };
-                let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers)?;
-                Ok((network, vae))
+                let network = Network::load(&mut file, &job, &device, turns).map_err(|e| match e {
+                    crate::LoadError::Weights(w) => not_this_model(&w),
+                    card => AiError::from(card),
+                })?;
+                let layers = crate::runner::vae_layers(side, turns == Turns::On);
+                let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers).map_err(|e| not_this_model(&e))?;
+                device.sync().map_err(|_| card_failed(&device, "loading the model"))?;
+                Ok::<_, AiError>((network, vae))
             })
             .ok_or_else(|| card_failed(&device, "loading the model"))?
-            .map_err(|e: WeightsError| not_this_model(&e))
         })?;
         if network.shape().patch != scale.mean.len() {
             return Err(not_this_model(&WeightsError::Config("the transformer and the VAE do not fit each other".to_owned())));
@@ -277,7 +289,7 @@ impl LoadedKlein {
         }
         let planes: Vec<f32> = (0..3).flat_map(|c| rgb.iter().skip(c).step_by(3).map(|v| f32::from(*v) / 255.0)).collect();
         progress(1);
-        let device = Device::default();
+        let device = crate::runner::device();
         let source = on_card(&device, "encoding the tile", || self.vae.encode(planes, side, stop))?;
         let source = sampler::tokens(&source, &self.scale, grid);
         // The noise is drawn as a picture of `patch` channels, and the tokens take it across them.
