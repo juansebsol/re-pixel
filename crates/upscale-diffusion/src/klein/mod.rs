@@ -49,14 +49,6 @@ pub const KLEIN_TILE: u32 = 768;
 const LATENT: usize = 32;
 const TOKEN_PIXELS: usize = 16;
 
-/// Klein 4B joins the source, noisy tile and instruction. Its gated layer produces two FP32 rows per token.
-pub(crate) const WIDEN_BYTES: u64 = {
-    let grid = KLEIN_TILE as u64 / TOKEN_PIXELS as u64;
-    let tokens = 2 * grid * grid + 512;
-    let hidden = 3 * 3072;
-    tokens * 2 * hidden * size_of::<f32>() as u64
-};
-
 /// Added to the variances the latent is scaled by.
 const VARIANCE_EPS: f32 = 1e-4;
 /// The largest transformer file the runner opens (the published one is 2.5 GB), and the largest VAE (168 MB).

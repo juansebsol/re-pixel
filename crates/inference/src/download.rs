@@ -262,27 +262,28 @@ impl Inference {
             if let Some(room) = room.as_mut() {
                 room.folder = Some(now.folder);
                 room.refusal = Some(crate::folder::MISSING.to_owned());
+                room.unread_card = None;
             }
             return Ok(room);
         }
         room_in(what, Some(&now.folder), Some(&self.default_models))
     }
 
-    /// Accepts, at the person's own risk, installing and running the large models on this PC's graphics card
-    /// although how much memory it has of its own could not be read ([`crate::UnreadCard`]). It is recorded beside the
-    /// model's files for this card by name, so another card is asked about again. Refused where there is nothing to
-    /// accept: on a Mac or Linux, where no card answered, and where the card's memory was read (too little is refused
-    /// outright).
+    /// Confirm unreadable VRAM for Fine detail.
     pub fn accept_unread_card(&self) -> Result<(), InferenceError> {
-        let computer = crate::room::Computer::this_one(Some(&self.default_models));
-        let Some(name) = computer.unread_card() else {
-            let why = match &computer.card {
-                _ if computer.system != crate::room::System::Windows => "it is asked only on a Windows PC".to_owned(),
-                Some(crate::Card { name, .. }) => format!("how much memory {name} has of its own was read"),
-                None => "no graphics card answered".to_owned(),
-            };
-            return Err(InferenceError::Install(format!("there is no unread graphics card to accept: {why}")));
-        };
+        self.accept_unread_card_for(Downloadable::Upscaler(UpscaleModel::FineDetail))
+    }
+
+    /// Only remember a confirmation when it clears the last obstacle to this download.
+    pub fn accept_unread_card_for(&self, what: Downloadable) -> Result<(), InferenceError> {
+        let missing = || InferenceError::Install("There is no unread graphics card to accept.".to_owned());
+        let room = self.download_room(what)?.ok_or_else(missing)?;
+        match room.unread_card {
+            Some(crate::UnreadCard::Accepted) => return Ok(()),
+            Some(crate::UnreadCard::MayAccept) => {}
+            None => return Err(room.refusal.map(InferenceError::Install).unwrap_or_else(missing)),
+        }
+        let name = &room.card_here.ok_or_else(missing)?.name;
         crate::card::set_accepted_card(&self.default_models, Some(name))
             .map_err(|e| InferenceError::Install(format!("the acceptance could not be recorded: {}", e.kind())))
     }

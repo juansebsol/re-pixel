@@ -275,10 +275,6 @@ impl GpuBuffer {
     pub fn fits_decoder(self, side: u32) -> bool {
         decoder_pixels(self.bytes, self.half) >= u64::from(side).pow(2)
     }
-
-    pub fn fits_klein(self) -> bool {
-        self.fits_decoder(crate::KLEIN_TILE) && self.bytes >= crate::klein::WIDEN_BYTES
-    }
 }
 
 /// The driver limit on the GPU selected for diffusion.

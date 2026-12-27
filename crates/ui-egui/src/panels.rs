@@ -105,6 +105,7 @@ fn model_use(model: UpscaleModel) -> &'static str {
         UpscaleModel::Art => "Drawings, anime and cartoons",
         UpscaleModel::Text => "Screenshots, scans and text",
         UpscaleModel::FineDetail | UpscaleModel::FineDetailLight if cfg!(target_os = "macos") => "Draws new detail; slow, needs 16 GB of memory",
+        UpscaleModel::FineDetail | UpscaleModel::FineDetailLight if cfg!(target_os = "linux") => "Draws new detail slowly. Requires a GPU.",
         UpscaleModel::FineDetailLight => "Draws new detail; slow, needs a 4 GB graphics card and 8 GB of memory",
         UpscaleModel::FineDetail => "Draws new detail; slow, needs a 4 GB graphics card and 16 GB of memory",
     }

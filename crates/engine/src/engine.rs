@@ -632,7 +632,8 @@ impl Engine {
     fn expected(&self, model: UpscaleModel) -> Option<Timing> {
         match self.timings.get(&model) {
             Some(measured) => Some(Timing { setup: 0.0, tile: measured.tile }),
-            None => model.is_fine_detail().then_some(Timing { setup: FINE_DETAIL_SETUP_SECONDS, tile: FINE_DETAIL_TILE_SECONDS }),
+            None => (model.is_fine_detail() && cfg!(any(windows, target_os = "macos")))
+                .then_some(Timing { setup: FINE_DETAIL_SETUP_SECONDS, tile: FINE_DETAIL_TILE_SECONDS }),
         }
     }
 
@@ -652,7 +653,9 @@ impl Engine {
         }
         .map_err(not_ready)?;
         let fine_detail = model.fine_detail_version();
-        let typical = fine_detail.map(|_| Timing { setup: FINE_DETAIL_SETUP_SECONDS, tile: FINE_DETAIL_TILE_SECONDS });
+        let typical = fine_detail
+            .filter(|_| cfg!(any(windows, target_os = "macos")))
+            .map(|_| Timing { setup: FINE_DETAIL_SETUP_SECONDS, tile: FINE_DETAIL_TILE_SECONDS });
         let needs = room.map(|room| Needs {
             disk: room.disk,
             disk_free: room.disk_free,
@@ -810,7 +813,7 @@ impl Engine {
             if !matches!(model, DownloadModel::FineDetail | DownloadModel::FineDetailLight | DownloadModel::Dust) {
                 return Err(EngineError::NotReady("accept_unread_card applies only to the fine-detail model and the dust and color model.".to_owned()));
             }
-            inference.accept_unread_card().map_err(|e| EngineError::NotReady(e.to_string()))?;
+            inference.accept_unread_card_for(model.what()).map_err(|e| EngineError::NotReady(e.to_string()))?;
             self.events.push(Event::ModelsChanged);
         }
         check_terms(model, accepted)?;
@@ -1578,7 +1581,9 @@ mod tests {
             panic!("an estimate")
         };
         assert_eq!(scale, 2, "the smallest native scale that reaches 2×");
-        assert!(!measured && setup_seconds > 0.0 && seconds.is_some(), "before any run: the typical figure, with the model's preparing");
+        assert!(!measured);
+        assert_eq!(seconds.is_some(), cfg!(any(windows, target_os = "macos")));
+        assert_eq!(setup_seconds > 0.0, seconds.is_some());
         let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
         assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
         let seen = runner.seen.lock().unwrap().clone();

@@ -711,14 +711,17 @@ fn the_fine_detail_model_says_what_it_is_and_its_download_shows_what_it_needs_fi
     }
     // The version for this computer is the one shown first: the light one on a PC with too little memory for the full one.
     let light = repixel_inference::recommended_fine_detail() == repixel_core::FineDetailVersion::Light;
-    let (memory, name, size) =
-        if light { ("Needs 8 GB", "Kandinsky ImageSR 2.0 Flash", "About 2 billion") } else { ("Needs 16 GB", "Kandinsky ImageSR 2.0", "About 4 billion") };
+    let (memory, name, size) = if light {
+        ("Needs 7 GiB reported", "Kandinsky ImageSR 2.0 Flash", "About 2 billion")
+    } else {
+        (if cfg!(target_os = "macos") { "Needs 16 GiB reported" } else { "Needs 15 GiB reported" }, "Kandinsky ImageSR 2.0", "About 4 billion")
+    };
     assert!(row("Memory", memory), "the memory it needs: {shown:?}");
     // The model is named under the title; what it is waits on its own tab.
     assert!(shown.iter().any(|t| t == name), "the model's name: {shown:?}");
     assert!(!shown.iter().any(|t| t == size), "its details are on their own tab: {shown:?}");
     let measured_on = if cfg!(target_os = "macos") { "on an Apple M4" } else { "on an RTX 3070" };
-    assert!(shown.iter().any(|t| t.contains(measured_on)), "how long it takes: {shown:?}");
+    assert_eq!(shown.iter().any(|t| t.contains(measured_on)), cfg!(any(windows, target_os = "macos")), "how long it takes: {shown:?}");
     assert!(!shown.iter().any(|t| t == "I accept these terms for my own use"), "its terms need no acceptance: {shown:?}");
     assert!(app.borrow().as_ref().is_some_and(|a| a.last_error().is_none() && a.engine().state().jobs.is_empty()), "nothing started");
     let details = fixture.by_label("Model details").expect("the window has a Model details tab");
@@ -744,7 +747,11 @@ fn fine_detail_sets_its_new_detail_by_keyboard_shows_its_time_first_and_says_its
     fixture.click(&fine).settle();
     let shown = texts(&fixture);
     let typical = if cfg!(target_os = "macos") { "typical on an Apple M4" } else { "typical on an RTX 3070" };
-    assert!(shown.iter().any(|t| t.starts_with("About") && t.contains(typical)), "its time before it runs: {shown:?}");
+    assert_eq!(
+        shown.iter().any(|t| t.starts_with("About") && t.contains(typical)),
+        cfg!(any(windows, target_os = "macos")),
+        "its time before it runs: {shown:?}"
+    );
     // The strength is a named slider that the arrow keys move a level a press.
     let level = |app: &Shared| {
         let app = app.borrow();
@@ -1033,7 +1040,10 @@ fn without_the_dust_model_the_panel_offers_its_download_and_shows_what_it_needs_
     fixture.click(&button).settle();
     let shown = texts(&fixture);
     assert!(shown.iter().any(|t| t == "FLUX.2 [klein] 4B"), "the window names the model: {shown:?}");
-    assert!(shown.iter().any(|t| t == "Needs 16 GB"), "and the memory it needs: {shown:?}");
+    assert!(
+        shown.iter().any(|t| t == if cfg!(any(windows, target_os = "linux")) { "Needs 15 GiB reported" } else { "Needs 16 GiB reported" }),
+        "and the memory it needs: {shown:?}"
+    );
     assert!(app.borrow().as_ref().is_some_and(|a| a.last_error().is_none() && a.engine().state().jobs.is_empty()), "nothing started");
 }
 

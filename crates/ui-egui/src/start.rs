@@ -6,6 +6,7 @@
 //! eframe leaves the Dock alone and macOS keeps the bundle's `RePixel.icns`, drawn in its own style; run from a
 //! build folder (`cargo run`), it gets the icon's picture.
 
+use crate::app::{ModelStatuses, model_statuses};
 use craft::egui::{Context, IconData, RawInput, Ui};
 use craft::i18n::han;
 use craft::ui::fonts::{I18nScripts, SystemCandidates, UiFonts};
@@ -15,6 +16,7 @@ use craft::ui::runtime::frame::request_repaint_after;
 use craft::ui::runtime::motion;
 use craft::ui::shell::app::{AppSpec, ShellApp, native_options};
 use craft::ui::shell::embed;
+use repixel_engine::{Engine, Services};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,7 +25,7 @@ const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/repixel-1024.pn
 
 /// Opens the root window described by `spec` and runs `make`'s app until it closes. The framework's runtime is
 /// installed on eframe's context before `make` runs; an install error ends the run with it.
-pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> A + 'static) -> Result<(), String> {
+pub fn run<A: ShellApp + 'static>(spec: AppSpec, services: Services, make: impl FnOnce(&Context, Engine, ModelStatuses) -> A + 'static) -> Result<(), String> {
     let mut options = native_options(&spec);
     let exe = std::env::current_exe().ok();
     options.viewport = options.viewport.with_icon(window_icon(exe.as_deref()));
@@ -46,9 +48,15 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, make: impl FnOnce(&Context) -> 
             }
             let fonts = interface_fonts(sys_locale::get_locales());
             embed::install(&cc.egui_ctx, install, &fonts).map_err(|error| format!("the runtime could not be installed: {error}"))?;
-            let app = make(&cc.egui_ctx);
-            log::info!("the window is ready");
-            Ok(Box::new(Driver { app }))
+            let driver = if cfg!(target_os = "linux") && services.inference.is_some() {
+                Driver::FirstFrame(Box::new(services), Box::new(make))
+            } else {
+                let (engine, statuses) = prepare(services);
+                let app = make(&cc.egui_ctx, engine, statuses);
+                log::info!("the window is ready");
+                Driver::Ready(app)
+            };
+            Ok(Box::new(driver))
         }),
     )
     .map_err(|e| e.to_string())
@@ -108,32 +116,87 @@ fn in_app_bundle(exe: &Path) -> bool {
     name(macos) == "MacOS" && name(contents) == "Contents" && name(bundle).ends_with(".app")
 }
 
-/// eframe's `App` over RePixel's `ShellApp`, calling the framework's hooks in [`embed`] as the framework's own `run`
-/// does.
-struct Driver<A> {
-    app: A,
+fn prepare(services: Services) -> (Engine, ModelStatuses) {
+    let mut engine = Engine::new(services);
+    let statuses = model_statuses(&mut engine);
+    (engine, statuses)
+}
+
+type MakeApp<A> = Box<dyn FnOnce(&Context, Engine, ModelStatuses) -> A>;
+
+enum Driver<A> {
+    FirstFrame(Box<Services>, MakeApp<A>),
+    Checking(std::thread::JoinHandle<(Engine, ModelStatuses)>, MakeApp<A>),
+    Ready(A),
+    Failed,
+}
+
+impl<A> Driver<A> {
+    fn advance(&mut self, ctx: &Context) {
+        match self {
+            Self::FirstFrame(..) if ctx.cumulative_frame_nr() > 0 => {}
+            Self::Checking(worker, _) if worker.is_finished() => {}
+            _ => return,
+        }
+        *self = match std::mem::replace(self, Self::Failed) {
+            Self::FirstFrame(services, make) => match std::thread::Builder::new().spawn(move || prepare(*services)) {
+                Ok(worker) => Self::Checking(worker, make),
+                Err(error) => {
+                    log::error!("Cannot start model discovery: {error}");
+                    Self::Failed
+                }
+            },
+            Self::Checking(worker, make) => match worker.join() {
+                Ok((engine, statuses)) => {
+                    let app = make(ctx, engine, statuses);
+                    log::info!("the window is ready");
+                    Self::Ready(app)
+                }
+                Err(_) => Self::Failed,
+            },
+            other => other,
+        };
+    }
 }
 
 impl<A: ShellApp> eframe::App for Driver<A> {
     fn raw_input_hook(&mut self, ctx: &Context, _: &mut RawInput) {
+        self.advance(ctx);
+        let Self::Ready(app) = self else { return };
         embed::before_input(ctx, |output| {
-            self.app.output(output);
-            self.app.frame_input()
+            app.output(output);
+            app.frame_input()
         });
     }
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.app.logic(ctx);
+        let Self::Ready(app) = self else { return };
+        app.logic(ctx);
         let now = motion::now();
-        if let Some(due) = self.app.tick(now) {
+        if let Some(due) = app.tick(now) {
             request_repaint_after(ctx, due.saturating_duration_since(now).as_secs_f64());
         }
-        embed::logic(ctx, || self.app.close_requested());
+        embed::logic(ctx, || app.close_requested());
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let Self::Ready(app) = self else {
+            let tr = crate::Tr::english();
+            if matches!(self, Self::Failed) {
+                ui.vertical_centered(|ui| {
+                    ui.label(tr.t("Could not start RePixel. Close the window and try again."));
+                    if ui.button(tr.t("Close")).clicked() {
+                        ui.ctx().send_viewport_cmd(craft::egui::ViewportCommand::Close);
+                    }
+                });
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                ui.centered_and_justified(|ui| ui.label(tr.t("Checking available models…")));
+            }
+            return;
+        };
         embed::before_ui(ui.ctx(), frame);
-        self.app.ui(ui);
+        app.ui(ui);
     }
 }
 
@@ -142,6 +205,26 @@ mod tests {
     use super::*;
     use craft::egui::{CentralPanel, FontId};
     use craft::ui::fonts::{FontCandidates, MAX_SCRIPT_READS};
+
+    #[test]
+    fn discovery_waits_for_a_frame_and_returns_to_the_ui_thread() {
+        let ctx = Context::default();
+        let main = std::thread::current().id();
+        let mut driver = Driver::FirstFrame(Box::default(), Box::new(|_, _, _| std::thread::current().id()));
+        driver.advance(&ctx);
+        assert!(matches!(driver, Driver::FirstFrame(..)));
+        let _ = ctx.run_ui(RawInput::default(), |_| {});
+        driver.advance(&ctx);
+        while let Driver::Checking(worker, _) = &driver {
+            assert_ne!(worker.thread().id(), main);
+            if worker.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        driver.advance(&ctx);
+        assert!(matches!(driver, Driver::Ready(id) if id == main));
+    }
 
     /// A context that has drawn `names` with the interface's fonts for a user who reads `languages`.
     fn drawn(languages: &[&str], names: &[&str]) -> Context {
