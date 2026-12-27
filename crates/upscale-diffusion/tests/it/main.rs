@@ -307,6 +307,7 @@ fn the_tile_size_sets_the_scale_and_other_tiles_and_strengths_are_refused() {
         let Payload::Inline { data, .. } = &out[0].payload else { panic!("an inline picture") };
         assert_eq!(decode(data).unwrap().dimensions(), (64, 64), "a {side}-px tile comes back at the model's tile");
     }
+    assert_eq!(model.upscale_rgb(&[], u32::MAX, 4).unwrap_err().kind, ErrorKind::InvalidRequest);
     let mut refused = |r: Request| model.run(&r, &RunContext::detached()).map(|_| ()).unwrap_err().kind;
     let capability = CapabilityId::parse("image.upscale").unwrap();
     let oblong = Request::new(capability).with_input(InputRole::Source, Payload::inline("image/png", png(scene(32)[..16 * 32 * 3].to_vec(), 32, 16)).unwrap());

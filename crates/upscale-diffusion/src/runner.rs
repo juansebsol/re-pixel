@@ -645,7 +645,7 @@ impl LoadedDiffusion {
     fn upscale_on_its_stream(&self, rgb: &[u8], side: u32, creativity: u32, stop: &dyn Fn() -> bool, progress: &dyn Fn(u8)) -> Result<Vec<u8>, AiError> {
         let tile = self.config.tile();
         let s = side as usize;
-        if s == 0 || rgb.len() != s * s * 3 {
+        if s == 0 || s > tile || rgb.len() != s * s * 3 {
             return Err(AiError::invalid("The tile's size and its pixels do not match."));
         }
         let scale = tile.is_multiple_of(s).then(|| (tile / s) as u32).filter(|f| config::SCALES.contains(f)).ok_or_else(|| wrong_tile(tile))?;
