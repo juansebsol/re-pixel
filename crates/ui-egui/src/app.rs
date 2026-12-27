@@ -1229,7 +1229,7 @@ impl RePixelApp {
 }
 
 /// Memory as it is sold, in whole gigabytes to the nearest: Windows shows a 16 GB PC a little less.
-pub(crate) fn whole_gb(bytes: u64) -> u64 {
+fn whole_gb(bytes: u64) -> u64 {
     bytes.saturating_add(512 << 20) >> 30
 }
 
