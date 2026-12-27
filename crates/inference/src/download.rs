@@ -153,25 +153,29 @@ pub fn download_terms(what: Downloadable) -> Result<Download, InferenceError> {
 /// What installing `what` needs of this computer where the models folder is not known: every file fetched, and the
 /// free disk not read. [`Inference::download_room`] knows the folder.
 pub fn download_room(what: Downloadable) -> Result<Option<crate::Room>, InferenceError> {
-    room_in(what, None, None)
+    room_in(what, None, None, None)
 }
 
 /// [`download_room`] for the models folder `models` when known: the files already there are not counted, and the free
 /// disk is read where it is. `home` is the default models folder, where an unread graphics card's acceptance is kept.
-fn room_in(what: Downloadable, models: Option<&Path>, home: Option<&Path>) -> Result<Option<crate::Room>, InferenceError> {
+fn room_in(what: Downloadable, models: Option<&Path>, home: Option<&Path>, verified: Option<bool>) -> Result<Option<crate::Room>, InferenceError> {
     let Some(large) = large(what) else { return Ok(None) };
     // Sizes only, so asking is quick: the download itself checks every file's SHA-256.
     let there =
         |file: &ModelFile| models.is_some_and(|m| std::fs::metadata(m.join(&file.folder).join(&file.filename)).is_ok_and(|f| f.len() == file.size_bytes));
-    // Fine detail's transformer is converted as well as fetched, unless it was before.
-    let q8 = fine_detail_version(what).map(fine_detail_q8_file);
-    let converted = q8.as_ref().is_some_and(there);
-    let fetched = |f: &&ModelFile| !(converted && is_the_original(what, f)) && !there(f);
-    let writes = files(what)?.iter().filter(fetched).map(|f| f.size_bytes).sum::<u64>() + q8.filter(|_| !converted).map_or(0, |f| f.size_bytes);
+    let writes = install_bytes(what, verified, there)?;
     let free = models.and_then(crate::room::free_disk);
     let mut room = large.room(&crate::room::Computer::this_one(home), free, writes);
     room.folder = models.map(Path::to_path_buf);
     Ok(Some(room))
+}
+
+fn install_bytes(what: Downloadable, verified: Option<bool>, there: impl Fn(&ModelFile) -> bool) -> Result<u64, InferenceError> {
+    // Fine detail's transformer is converted as well as fetched, unless it was before.
+    let q8 = fine_detail_version(what).map(fine_detail_q8_file);
+    let converted = verified.unwrap_or_else(|| q8.as_ref().is_some_and(&there));
+    let fetched = |f: &&ModelFile| !(converted && is_the_original(what, f)) && !there(f);
+    Ok(files(what)?.iter().filter(fetched).map(|f| f.size_bytes).sum::<u64>() + q8.filter(|_| !converted).map_or(0, |f| f.size_bytes))
 }
 
 /// The rules `what` must meet on this computer, for a model that has any.
@@ -258,7 +262,7 @@ impl Inference {
         }
         let now = self.models_folder()?;
         if now.missing {
-            let mut room = room_in(what, None, Some(&self.default_models))?;
+            let mut room = room_in(what, None, Some(&self.default_models), None)?;
             if let Some(room) = room.as_mut() {
                 room.folder = Some(now.folder);
                 room.refusal = Some(crate::folder::MISSING.to_owned());
@@ -266,7 +270,7 @@ impl Inference {
             }
             return Ok(room);
         }
-        room_in(what, Some(&now.folder), Some(&self.default_models))
+        room_in(what, Some(&now.folder), Some(&self.default_models), None)
     }
 
     /// Confirm unreadable VRAM for Fine detail.
@@ -333,11 +337,12 @@ impl Inference {
         }
         let models = self.models_for_writing()?;
         self.refuse_second_copy(what, &models)?;
-        if let Some(refusal) = room_in(what, Some(&models), Some(&self.default_models))?.and_then(|room| room.refusal) {
+        // A damaged 8-bit file can still have the expected size. Budget for its replacement before fetching anything.
+        let converted = Inference::fine_detail_converted(what, &models);
+        if let Some(refusal) = room_in(what, Some(&models), Some(&self.default_models), Some(converted))?.and_then(|room| room.refusal) {
             return Err(InferenceError::Install(refusal));
         }
         // Fine detail: once RePixel's 8-bit file is in place the publisher's original is not needed (nor kept) again.
-        let converted = Inference::fine_detail_converted(what, &models);
         let skip = |file: &ModelFile| converted && is_the_original(what, file);
         let total: u64 = files.iter().filter(|f| !skip(f)).map(|f| f.size_bytes).sum();
         let mut before = 0u64;
@@ -406,6 +411,15 @@ impl Inference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_conversion_check_budgets_for_both_transformers() {
+        let what = Downloadable::Upscaler(UpscaleModel::FineDetail);
+        let q8 = fine_detail_q8_file(FineDetailVersion::Full);
+        let disk = |verified| install_bytes(what, verified, |f| f.filename == q8.filename).unwrap();
+        let original = files(what).unwrap().into_iter().find(|f| is_the_original(what, f)).unwrap();
+        assert_eq!(disk(Some(false)), disk(None) + original.size_bytes + q8.size_bytes);
+    }
 
     #[test]
     fn every_model_has_its_publishers_files_and_only_the_face_model_asks_for_terms() {
