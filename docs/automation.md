@@ -143,6 +143,11 @@ Engine commands for enhancement:
   `GFPGANv1.4.pth` with `face_detection_yunet_2023mar.onnx` beside it the face model; the result says which), and
   `models.status`, which reports each model (`upscale`, `web_photo`, `faces`) and where it runs
   (`"devices": "Metal GPU"`);
+- `models.recover_imports` (`{"model":"fine_detail"}`) removes abandoned temporary copies in the model's folder.
+  The desktop runs it before opening the download dialog. Checking terms leaves these files alone.
+  Recovery skips active copies and files already gone. It reports a missing drive immediately. If a copy cannot be
+  removed, recovery checks the remaining copies before reporting the first error. Installation logs cleanup failures
+  and checks the space left on the drive.
 - `models.terms` (`{"model":"general"}`, `photo`, `photo_fast`, `web_photo`, `art`, `text`, `fine_detail`,
   `compression`, `dust` or `faces`): each file the download fetches, its size, site and terms, and whether the terms
   must be accepted (`{"result":"terms","files":[…],"bytes":…}`). For `fine_detail` and `dust` it adds `needs`: the free

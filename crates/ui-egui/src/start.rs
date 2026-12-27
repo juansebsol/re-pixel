@@ -17,7 +17,7 @@ use craft::ui::runtime::motion;
 use craft::ui::shell::app::{AppSpec, ShellApp, native_options};
 use craft::ui::shell::embed;
 use repixel_engine::{Engine, Services};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The app icon (`cargo xtask icon` makes it), for a window opened outside the app bundle.
@@ -25,7 +25,12 @@ const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/repixel-1024.pn
 
 /// Opens the root window described by `spec` and runs `make`'s app until it closes. The framework's runtime is
 /// installed on eframe's context before `make` runs; an install error ends the run with it.
-pub fn run<A: ShellApp + 'static>(spec: AppSpec, services: Services, make: impl FnOnce(&Context, Engine, ModelStatuses) -> A + 'static) -> Result<(), String> {
+pub fn run<A: ShellApp + 'static>(
+    spec: AppSpec,
+    services: Services,
+    open: Vec<PathBuf>,
+    make: impl FnOnce(&Context, Engine, ModelStatuses, Vec<PathBuf>) -> A + 'static,
+) -> Result<(), String> {
     let mut options = native_options(&spec);
     let exe = std::env::current_exe().ok();
     options.viewport = options.viewport.with_icon(window_icon(exe.as_deref()));
@@ -49,10 +54,10 @@ pub fn run<A: ShellApp + 'static>(spec: AppSpec, services: Services, make: impl 
             let fonts = interface_fonts(sys_locale::get_locales());
             embed::install(&cc.egui_ctx, install, &fonts).map_err(|error| format!("the runtime could not be installed: {error}"))?;
             let driver = if cfg!(target_os = "linux") && services.inference.is_some() {
-                Driver::FirstFrame(Box::new(services), Box::new(make))
+                Driver::FirstFrame(Box::new(services), Box::new(make), open)
             } else {
                 let (engine, statuses) = prepare(services);
-                let app = make(&cc.egui_ctx, engine, statuses);
+                let app = make(&cc.egui_ctx, engine, statuses, open);
                 log::info!("the window is ready");
                 Driver::Ready(app)
             };
@@ -122,33 +127,37 @@ fn prepare(services: Services) -> (Engine, ModelStatuses) {
     (engine, statuses)
 }
 
-type MakeApp<A> = Box<dyn FnOnce(&Context, Engine, ModelStatuses) -> A>;
+type MakeApp<A> = Box<dyn FnOnce(&Context, Engine, ModelStatuses, Vec<PathBuf>) -> A>;
 
 enum Driver<A> {
-    FirstFrame(Box<Services>, MakeApp<A>),
-    Checking(std::thread::JoinHandle<(Engine, ModelStatuses)>, MakeApp<A>),
+    FirstFrame(Box<Services>, MakeApp<A>, Vec<PathBuf>),
+    Checking(std::thread::JoinHandle<(Engine, ModelStatuses)>, MakeApp<A>, Vec<PathBuf>),
     Ready(A),
     Failed,
 }
 
 impl<A> Driver<A> {
-    fn advance(&mut self, ctx: &Context) {
+    fn advance(&mut self, ctx: &Context, input: &mut RawInput) {
+        // Drops last one frame. Keep their paths with the command-line files until the workspace opens.
+        if let Self::FirstFrame(_, _, open) | Self::Checking(_, _, open) = self {
+            open.extend(input.dropped_files.drain(..).map(|file| file.path().to_owned()).filter(|path| !path.as_os_str().is_empty()));
+        }
         match self {
             Self::FirstFrame(..) if ctx.cumulative_frame_nr() > 0 => {}
-            Self::Checking(worker, _) if worker.is_finished() => {}
+            Self::Checking(worker, ..) if worker.is_finished() => {}
             _ => return,
         }
         *self = match std::mem::replace(self, Self::Failed) {
-            Self::FirstFrame(services, make) => match std::thread::Builder::new().spawn(move || prepare(*services)) {
-                Ok(worker) => Self::Checking(worker, make),
+            Self::FirstFrame(services, make, open) => match std::thread::Builder::new().spawn(move || prepare(*services)) {
+                Ok(worker) => Self::Checking(worker, make, open),
                 Err(error) => {
                     log::error!("Cannot start model discovery: {error}");
                     Self::Failed
                 }
             },
-            Self::Checking(worker, make) => match worker.join() {
+            Self::Checking(worker, make, open) => match worker.join() {
                 Ok((engine, statuses)) => {
-                    let app = make(ctx, engine, statuses);
+                    let app = make(ctx, engine, statuses, open);
                     log::info!("the window is ready");
                     Self::Ready(app)
                 }
@@ -160,8 +169,8 @@ impl<A> Driver<A> {
 }
 
 impl<A: ShellApp> eframe::App for Driver<A> {
-    fn raw_input_hook(&mut self, ctx: &Context, _: &mut RawInput) {
-        self.advance(ctx);
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        self.advance(ctx, input);
         let Self::Ready(app) = self else { return };
         embed::before_input(ctx, |output| {
             app.output(output);
@@ -210,20 +219,39 @@ mod tests {
     fn discovery_waits_for_a_frame_and_returns_to_the_ui_thread() {
         let ctx = Context::default();
         let main = std::thread::current().id();
-        let mut driver = Driver::FirstFrame(Box::default(), Box::new(|_, _, _| std::thread::current().id()));
-        driver.advance(&ctx);
+        #[derive(Debug)]
+        struct DropPath(&'static str);
+        impl craft::egui::DroppedFile for DropPath {
+            fn path(&self) -> &Path {
+                Path::new(self.0)
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Err("path only".into())
+            }
+        }
+        let mut driver = Driver::FirstFrame(Box::default(), Box::new(|_, _, _, paths| (std::thread::current().id(), paths)), vec!["initial.png".into()]);
+        let mut input = RawInput::default();
+        input.dropped_files.push(Arc::new(DropPath("first.png")));
+        driver.advance(&ctx, &mut input);
         assert!(matches!(driver, Driver::FirstFrame(..)));
         let _ = ctx.run_ui(RawInput::default(), |_| {});
-        driver.advance(&ctx);
-        while let Driver::Checking(worker, _) = &driver {
+        driver.advance(&ctx, &mut input);
+        while let Driver::Checking(worker, ..) = &driver {
             assert_ne!(worker.thread().id(), main);
             if worker.is_finished() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        driver.advance(&ctx);
-        assert!(matches!(driver, Driver::Ready(id) if id == main));
+        input.dropped_files.push(Arc::new(DropPath("folder")));
+        driver.advance(&ctx, &mut input);
+        assert!(matches!(&driver, Driver::Ready((id, _)) if *id == main));
+        let Driver::Ready((_, paths)) = &driver else { return };
+        assert_eq!(paths, &[PathBuf::from("initial.png"), PathBuf::from("first.png"), PathBuf::from("folder")]);
+        assert!(input.dropped_files.is_empty());
+        input.dropped_files.push(Arc::new(DropPath("later.png")));
+        driver.advance(&ctx, &mut input);
+        assert_eq!(input.dropped_files.len(), 1, "the workspace handles later drops");
     }
 
     /// A context that has drawn `names` with the interface's fonts for a user who reads `languages`.

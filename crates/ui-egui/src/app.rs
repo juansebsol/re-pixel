@@ -412,6 +412,11 @@ impl RePixelApp {
     /// Opens `model`'s download window: what the model is, what is fetched and on what terms. The download starts when
     /// the person confirms it there. Fine detail's window offers both its versions, `model` first shown.
     pub(crate) fn open_download(&mut self, model: DownloadModel) {
+        // A full disk disables Download before installation gets a chance to recover space.
+        let recover = Command::ModelsRecoverImports { model };
+        if self.engine.check(&recover).is_ok() {
+            self.dispatch(recover);
+        }
         let models = match model.fine_detail_version() {
             Some(_) => FineDetailVersion::ALL.map(|v| DownloadModel::upscaler(v.model())).to_vec(),
             None => vec![model],
@@ -1224,7 +1229,7 @@ impl RePixelApp {
 }
 
 /// Memory as it is sold, in whole gigabytes to the nearest: Windows shows a 16 GB PC a little less.
-pub(crate) fn whole_gb(bytes: u64) -> u64 {
+fn whole_gb(bytes: u64) -> u64 {
     bytes.saturating_add(512 << 20) >> 30
 }
 
@@ -1541,7 +1546,7 @@ pub fn run(services: Services, open: Vec<PathBuf>) -> Result<(), String> {
     // The app draws its own title bar (the cube and the name); `REPIXEL_TITLEBAR=system` gives the system's back.
     let frame = policy::decide_for(Prefix::new("REPIXEL"), policy::Backend::from_env(), policy::TitleBarPref::Integrated);
     let spec = AppSpec::new(APP_ID, "RePixel", Defaults::new(WINDOW, WINDOW_MIN)).placement(Arc::new(Mutex::new(placement))).frame(frame);
-    crate::start::run(spec, services, move |ctx: &Context, engine, statuses| {
+    crate::start::run(spec, services, open, move |ctx: &Context, engine, statuses, open| {
         let mut app = RePixelApp::with_models(engine, tr, statuses).with_settings(settings).with_host(ctx).with_system_menus(ctx);
         if !open.is_empty() {
             app.open_dropped(open);

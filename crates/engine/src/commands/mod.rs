@@ -208,6 +208,9 @@ pub enum Command {
         #[serde(default)]
         accept_terms: bool,
     },
+    /// Frees space occupied by interrupted manual imports in the model's folder.
+    #[serde(rename = "models.recover_imports")]
+    ModelsRecoverImports { model: DownloadModel },
     /// Reports what downloading a model fetches and on what terms.
     #[serde(rename = "models.terms")]
     ModelsTerms { model: DownloadModel },
@@ -588,6 +591,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         needs_selection: false,
     },
     CommandInfo {
+        id: "models.recover_imports",
+        summary: "Remove abandoned temporary copies from the model's folder before checking disk space",
+        kind: CommandKind::Change,
+        args: Some(r#"{"model": "fine_detail"}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
         id: "models.terms",
         summary: "Report what downloading a model fetches (files, sizes, sites) and on what terms",
         kind: CommandKind::Query,
@@ -684,6 +694,7 @@ impl Command {
             Command::ModelsInstall { .. } => "models.install",
             Command::ModelsDownload { .. } => "models.download",
             Command::ModelsInstallFiles { .. } => "models.install_files",
+            Command::ModelsRecoverImports { .. } => "models.recover_imports",
             Command::ModelsTerms { .. } => "models.terms",
             Command::ModelsSetPhotoVersion { .. } => "models.set_photo_version",
             Command::ModelsSetFineDetailVersion { .. } => "models.set_fine_detail_version",
@@ -1028,6 +1039,7 @@ mod tests {
             Command::ModelsInstall { path: PathBuf::from("/models/m.pth") },
             Command::ModelsDownload { model: DownloadModel::Faces, accept_terms: true, accept_unread_card: false },
             Command::ModelsInstallFiles { model: DownloadModel::General, paths: vec![PathBuf::from("/downloads/m.pth")], accept_terms: false },
+            Command::ModelsRecoverImports { model: DownloadModel::FineDetail },
             Command::ModelsTerms { model: DownloadModel::Faces },
             Command::ModelsSetPhotoVersion { version: PhotoVersion::Faster },
             Command::ModelsSetFineDetailVersion { version: FineDetailVersion::Light },

@@ -691,6 +691,27 @@ fn with_the_general_model_installed_the_denoise_download_names_only_the_file_it_
 }
 
 #[test]
+fn only_opening_the_download_dialog_recovers_abandoned_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let inference = repixel_inference::Inference::with_store(dir.path().join("ai/connections.json")).unwrap();
+    let stage = inference.models_folder().unwrap().folder.join(repixel_inference::WEIGHTS_FOLDER).join(".repixel-import-0123456789ab");
+    std::fs::create_dir_all(&stage).unwrap();
+    let partial = stage.join("weights.part");
+    std::fs::write(&partial, b"interrupted").unwrap();
+    let (mut fixture, app) = window_over(Services::standard(Some(inference)), None);
+    assert!(partial.exists(), "startup must leave the copy alone");
+    let query = Command::ModelsTerms { model: repixel_engine::DownloadModel::FineDetail };
+    app.borrow_mut().as_mut().unwrap().engine_query(query).unwrap();
+    assert_eq!(std::fs::read(&partial).unwrap(), b"interrupted");
+    let _picture = open_an_image(&mut fixture, &app);
+    let shown = settle_until(&mut fixture, |t| t.iter().any(|s| s.starts_with("Download Fine detail")));
+    let label = shown.iter().find(|s| s.starts_with("Download Fine detail")).unwrap();
+    let button = fixture.by_label(label).unwrap();
+    fixture.click(&button).settle();
+    assert!(!stage.exists());
+}
+
+#[test]
 fn the_fine_detail_model_says_what_it_is_and_its_download_shows_what_it_needs_first() {
     let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
     let _picture = open_an_image(&mut fixture, &app);
