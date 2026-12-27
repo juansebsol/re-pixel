@@ -40,9 +40,11 @@ Fine detail defaults to low memory mode on Linux. It uploads one block at a time
 
 On ARM64 Linux, start this build with `REPIXEL_APPLE_VULKAN=1 repixel` to let the diffusion models use an integrated Apple M-series Vulkan adapter even if it reports no conformance version. Only enable this for testing. If setup fails, RePixel falls back to normal GPU selection and buffer checks. Unset the variable to restore the default. The 128 MiB OpenGL limit on the tested M1 still prevents Fine detail from running through OpenGL.
 
-The experimental path submits up to two GPU tasks at once. On FP16 adapters it limits each storage binding to at most 512 MiB, which also bounds CubeCL’s bandwidth probe. The VAE processes large layers in strips even when the transformer stays on the GPU. It caps the usual FP32 convolution scratch matrix at 32 MiB and releases unused buffers before each change in spatial resolution. At synchronized layer and block boundaries, it checks Linux memory pressure. When the ten-second `full` average reaches 1%, it releases idle GPU buffers and pauses for 16 ms. A missing pressure file leaves the computation running.
+The experimental path submits up to two GPU tasks at once. On FP16 adapters it limits each storage binding to at most 512 MiB, which also bounds CubeCL’s bandwidth probe. The VAE processes large layers in strips even when the transformer stays on the GPU. It caps the usual FP32 convolution scratch matrix at 36 MiB and releases unused buffers before each change in spatial resolution. At synchronized layer and block boundaries, it checks Linux memory pressure. When the ten-second `full` average reaches 1%, it releases idle GPU buffers and pauses for 16 ms. A missing pressure file leaves the computation running.
 
-An earlier [16 GB M1 run](https://github.com/nabekhan/re-pixel/blob/75e9256/docs/progress/2026-12-26-linux-fine-detail-m1.md) finished a Fine detail tile at 4× in 296 seconds. The reference crop scored 48.05 dB against the publisher’s image. The [follow-up memory tests](https://github.com/nabekhan/re-pixel/blob/75e9256/docs/progress/2026-12-26-m1-memory.md) measured process RAM and Wayland frame intervals. Those measurements predate the Light and GPU reset changes.
+When Apple Vulkan initializes CubeCL first, RePixel uses one or two samples per kernel candidate with the default adaptive tuning budget. This affects the process, including later models. Existing runtimes and custom sample budgets keep their settings. RePixel does not save tuning results to disk.
+
+An [earlier build on a 16 GB M1](https://github.com/nabekhan/re-pixel/blob/75e9256/docs/progress/2026-12-26-m1-throughput.md) completed a 4× Fine detail tile in 162 seconds at 48.06 dB against the publisher’s crop. Three further tiles in the reference test took 96–101 seconds each in the final run. The [earlier experiments](https://github.com/nabekhan/re-pixel/blob/75e9256/docs/progress/2026-12-26-m1-memory.md) used different build settings. Those measurements predate the Light and GPU reset changes.
 
 ### Checking a Linux build
 
@@ -50,6 +52,13 @@ Run the synthetic GPU tests from the checkout before reporting hardware support.
 
 ```sh
 REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-diffusion -p repixel-inference --test it -- --nocapture --test-threads=1
+```
+
+To time all four reference images on Apple Vulkan, run the following with verified Fine detail weights in the model cache. The first tile includes kernel tuning. The other three reuse the same model.
+
+```sh
+REPIXEL_APPLE_VULKAN=1 REPIXEL_GPU_REQUIRED=1 REPIXEL_MODELS_REQUIRED=1 \
+  cargo test --release -p repixel-upscale-diffusion --test it the_real_model_matches_the_publishers_pipeline -- --exact --nocapture
 ```
 
 To compare memory modes on an integrated Linux GPU, put the verified Fine detail files in `models/cache/kandinsky-imagesr-2.0/`. Run the same 4× tile in separate processes. The test reports load time, tile time and image quality against the publisher’s reference crop.

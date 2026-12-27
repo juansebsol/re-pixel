@@ -25,6 +25,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+# Access the existing CubeCL runtime's tuning budget on Apple Vulkan.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["cubecl"] }
+
 # The graphics card through Metal on macOS, as the other runners build Candle and Burn there.
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "=0.11.1", default-features = false, features = ["metal"] }

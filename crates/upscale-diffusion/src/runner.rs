@@ -157,6 +157,21 @@ static APPLE_VULKAN: LazyLock<Option<(BurnDevice, AdapterInfo, u64)>> = LazyLock
         };
         let (device, queue) = burn::tensor::try_read_sync(adapter.request_device(&descriptor))?.ok()?;
         let setup = WgpuSetup { instance, adapter, device, queue, backend: info.backend };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use burn::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig, autotune::BenchConfig};
+
+            // CubeCL tunes once per process. Keep user settings and leave an active runtime alone.
+            let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
+            let bench = &mut config.autotune.bench;
+            let default = BenchConfig::default();
+            if bench.adaptive && bench.samples() == default.samples() && bench.short_circuit_samples == default.short_circuit_samples {
+                bench.min_samples = 1;
+                bench.max_samples = 2;
+                bench.short_circuit_samples = 1;
+                CubeClRuntimeConfig::try_set(config);
+            }
+        }
         let burn = BurnDevice::wgpu_options().tasks_max(2).memory_config(MemoryConfiguration::ExclusivePages).setup(setup).init().ok()?;
         Some((burn, info, limit))
     })

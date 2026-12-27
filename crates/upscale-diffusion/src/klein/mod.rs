@@ -6,9 +6,8 @@
 //!   given, so the caller takes from its answer only what was asked for: the damaged places (repixel-enhancement's
 //!   `dust`) or the colours (its `colorize`).
 //! - Two steps from the same noise every time, so a tile always gives the same result.
-//! - The transformer runs on Burn on every computer, from the 4-bit file as it is published (2.5 GB), which the
-//!   graphics card multiplies without unpacking. Off the Mac it takes turns with the VAE ([`Turns`]), as Fine detail's
-//!   does. The VAE is Fine detail's code with this model's weights.
+//! - The transformer runs on Burn on every computer, using the published 4-bit file (2.5 GB). Apple Vulkan
+//!   reuses expanded weights across token batches. Off the Mac the transformer takes turns with the VAE ([`Turns`]).
 //! - The model takes its instruction as the output of an 8 GB text model. RePixel only ever gives it one of two, so that
 //!   output, worked out once for each, ships with it ([`Instruction`]) and the text model does not.
 //! - The network is RePixel's own, written from the published architecture. The design and measurements are in

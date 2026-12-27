@@ -106,7 +106,7 @@ impl Conv {
             (1, Layers::InStrips) => POINT_STRIP_PIXELS,
             _ => STRIP_PIXELS,
         };
-        let budget = if crate::runner::apple_vulkan() { 8 << 20 } else { GEMM_COLUMN_ELEMENTS };
+        let budget = if crate::runner::apple_vulkan() { 9 << 20 } else { GEMM_COLUMN_ELEMENTS };
         let pixels = if self.matrix.is_some() { pixels.min(budget / (k * k * self.weight.dims()[1]).max(1)) } else { pixels };
         ((pixels / wo.max(1)).max(1), ho, wo)
     }
@@ -200,21 +200,16 @@ impl Conv {
         output.unwrap_or_else(|| Tensor::cat(joined, 2))
     }
 
-    /// Stack shifted views of one strip into columns. Interior strips already include their neighbouring rows.
+    /// Unfold each patch as a view, then put kernel offsets before channels to match as_matrix.
     fn forward_as_products(&self, x: Tensor<4>, matrix: &Tensor<2>, vertical: usize) -> Tensor<4> {
-        let [_, c, h, w] = x.dims();
-        let [out, _, k, _] = self.weight.dims();
+        let [out, c, k, _] = self.weight.dims();
         let p = self.pad;
-        let rows = h + 2 * vertical + 1 - k;
-        let columns = if k == 1 {
-            x.reshape([c, h * w])
-        } else {
-            let x = x.pad((p, p, vertical, vertical), PadMode::Constant(0.0));
-            let shifted = (0..k * k).map(|i| x.clone().slice([0..1, 0..c, i / k..i / k + rows, i % k..i % k + w]).reshape([c, rows * w])).collect();
-            Tensor::cat(shifted, 0)
-        };
+        let x = if p + vertical == 0 { x } else { x.pad((p, p, vertical, vertical), PadMode::Constant(0.0)) };
+        let windows = x.unfold::<5, _>(2, k, self.stride).unfold::<6, _>(3, k, self.stride);
+        let [_, _, rows, width, _, _] = windows.dims();
+        let columns = windows.permute([0, 4, 5, 1, 2, 3]).reshape([k * k * c, rows * width]);
         let y = matrix.clone().matmul(columns) + self.bias.clone().reshape([out, 1]);
-        y.reshape([1, out, rows, w])
+        y.reshape([1, out, rows, width])
     }
 }
 
@@ -224,9 +219,8 @@ fn as_matrix(weight: &Tensor<4>) -> Tensor<2> {
     weight.clone().permute([0, 2, 3, 1]).reshape([out, k * k * input])
 }
 
-/// Whether the stride-1 convolutions run as matrix products ([`Conv::forward_as_products`]): on Linux, where Burn's
-/// convolution kernels reach about a sixth of its matrix products' speed on an RTX 3090 (docs/hardware-support.md).
-/// Elsewhere Burn's own convolution, as measured there.
+/// Burn's matrix products ran six times faster than its convolutions on an RTX 3090.
+/// Apple Vulkan also benefits from using them for stride-2 downsampling.
 const GEMM_CONVOLUTIONS: bool = cfg!(target_os = "linux");
 /// The most elements a strip's stacked inputs may hold (64 Mi: 128 MB in f16, 256 MB in f32); twice as many is no
 /// faster on an RTX 3090.
@@ -377,7 +371,7 @@ impl Builder<'_> {
         // The down-sampling convolutions pad on the right and bottom themselves; the others pad by half the kernel.
         let pad = if stride == 1 { k / 2 } else { 0 };
         let weight = Tensor::<4>::from_data(TensorData::new(weight, [out, input, k, k]), self.device).cast(self.dtype);
-        let matrix = (GEMM_CONVOLUTIONS && stride == 1).then(|| as_matrix(&weight));
+        let matrix = (GEMM_CONVOLUTIONS && (stride == 1 || crate::runner::apple_vulkan())).then(|| as_matrix(&weight));
         let conv = Conv { weight, bias: Tensor::<1>::from_data(TensorData::new(bias, [out]), self.device).cast(self.dtype), stride, pad, matrix };
         Ok((conv, out))
     }
@@ -689,7 +683,7 @@ mod tests {
         if !crate::gpu::available(true) {
             return;
         }
-        let device = Device::default();
+        let device = crate::runner::device();
         // 150 rows of 64: output strips of 64, 64 and 22 rows, so every kind of strip edge is crossed.
         let x = pattern([1, 32, 150, 64], 0.5, &device);
         let block = Resnet {
@@ -711,7 +705,7 @@ mod tests {
         if !crate::gpu::available(true) {
             return;
         }
-        let device = Device::default();
+        let device = crate::runner::device();
         let x = pattern([1, 64, 40, 50], 1.5, &device);
         let n = norm(64, 9.0, &device);
         // Five groups at a time, then two: the last read holds fewer groups than the others.
@@ -727,7 +721,7 @@ mod tests {
         if !crate::gpu::available(true) {
             return;
         }
-        let device = Device::default();
+        let device = crate::runner::device();
         // Doubled to 82 × 132: output strips of 31, 31 and 20 rows, whose input rows start on even and odd rows of the
         // doubling.
         let x = pattern([1, 16, 41, 66], 0.25, &device);
@@ -742,13 +736,20 @@ mod tests {
         if !crate::gpu::available(true) {
             return;
         }
-        let device = Device::default();
+        let device = crate::runner::device();
         // 130 rows of 256, padded on the right and bottom, at stride 2: output strips of 32, 32 and 1 rows, the last
         // reading the added row of zeros.
         let x = pattern([1, 8, 130, 256], 0.75, &device);
-        let c = conv(8, 8, 3, 2, 8.0, &device);
-        let difference = largest_difference(c.after_edge(&x, Layers::InStrips), whole_conv(&c, x.pad((0, 1, 0, 1), PadMode::Constant(0.0))));
+        let mut c = conv(8, 8, 3, 2, 8.0, &device);
+        let reference = whole_conv(&c, x.clone().pad((0, 1, 0, 1), PadMode::Constant(0.0)));
+        let difference = largest_difference(c.after_edge(&x, Layers::InStrips), reference.clone());
         assert!(difference < ROUNDING, "the strips differ from the whole down-sampling by {difference}");
+        let matrix = as_matrix(&c.weight);
+        // The last output row reads two input rows and the padded edge.
+        let last = rows(&x, 128, 130).pad((0, 1, 0, 1), PadMode::Constant(0.0));
+        assert!(largest_difference(c.forward_as_products(last, &matrix, 0), rows(&reference, 64, 65)) < ROUNDING);
+        c.matrix = Some(matrix);
+        assert!(largest_difference(c.after_edge(&x, Layers::InStrips), reference) < ROUNDING);
     }
 
     #[test]
@@ -756,7 +757,7 @@ mod tests {
         if !crate::gpu::available(true) {
             return;
         }
-        let device = Device::default();
+        let device = crate::runner::device();
         for k in [1, 3] {
             let mut c = conv(32, 24, k, 1, 2.0, &device);
             let x = pattern([1, 32, 37, 29], 1.0, &device);

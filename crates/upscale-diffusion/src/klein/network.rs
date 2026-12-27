@@ -11,8 +11,7 @@
 //!   row, its column, and its place in the instruction.
 //!
 //! The blocks' linear layers are Burn's block-scaled 4-bit tensors made from the file's very Q4_0 blocks (one f16 scale
-//! per 32 values), multiplied in f32, which gives the product of the unpacked weights to the bit. Everything else runs
-//! in f32 but the attention, which runs in f16 where the card has it.
+//! per 32 values). Products run in f32 except on Apple Vulkan with f16 support. Attention uses f16 where available.
 //!
 //! On a graphics card with memory of its own the blocks wait in the processor's memory and go to the card one at a time
 //! ([`Turns::On`]), as Fine detail's do; crate::transformer_burn says why nothing is uploaded inside a stretch of
@@ -114,9 +113,23 @@ enum Block<M, V> {
 type HostBlock = Block<TensorData, TensorData>;
 type CardBlock = Block<Tensor<2>, Tensor<1>>;
 
-/// A matrix on `device`, turned to `[in, out]`.
+/// A matrix on `device`, in the file’s `[out, in]` order.
 fn matrix(data: &TensorData, device: &Device) -> Tensor<2> {
-    Tensor::<2>::from_data(data.clone(), device).transpose()
+    Tensor::<2>::from_data(data.clone(), device)
+}
+
+fn product(weight: &Tensor<2>) -> impl Fn(Tensor<2>) -> Tensor<2> + use<> {
+    // Expand Q4 once per group of token batches. M1 kernels can read fewer values than a packed word holds.
+    let weight = if crate::runner::apple_vulkan() && matches!(weight.dtype(), DType::QFloat(_)) {
+        let dtype = if weight.device().supports_dtype(FloatDType::F16) { FloatDType::F16 } else { FloatDType::F32 };
+        weight.clone().dequantize().cast(dtype)
+    } else {
+        weight.clone()
+    }
+    .transpose();
+    move |x| {
+        if weight.dtype() == DType::F16 { x.cast(FloatDType::F16).matmul(weight.clone()).cast(FloatDType::F32) } else { x.matmul(weight.clone()) }
+    }
 }
 
 impl HostBlock {
@@ -460,17 +473,18 @@ impl Network {
     fn double(&self, [image, text]: &[Stream<Tensor<2>, Tensor<1>>; 2], x: Tensor<2>, y: Tensor<2>, step: &CardStep) -> Result<[Tensor<2>; 2], Fault> {
         let ([pictures, width], [words, _]) = (x.dims(), y.dims());
         let read = |s: &Stream<Tensor<2>, Tensor<1>>, x: &Tensor<2>, [shift, scale, ..]: &[Tensor<2>; 6]| -> Result<[Tensor<3>; 3], Fault> {
-            let [joint] = by_tokens(&self.device, x.dims()[0], self.at_once, |tokens| {
-                [Self::modulate(x.clone().slice([tokens, 0..width]), shift, scale).matmul(s.query_key_value.clone())]
-            })?;
+            let qkv = product(&s.query_key_value);
+            let [joint] =
+                by_tokens(&self.device, x.dims()[0], self.at_once, |tokens| [qkv(Self::modulate(x.clone().slice([tokens, 0..width]), shift, scale))])?;
             Ok(self.split(joint, &s.query_norm, &s.key_norm))
         };
         let write = |s: &Stream<Tensor<2>, Tensor<1>>, x: Tensor<2>, a: Tensor<2>, [_, _, gate, shift, scale, last]: &[Tensor<2>; 6]| {
+            let (out, widen, narrow) = (product(&s.out), product(&s.widen), product(&s.narrow));
             by_tokens(&self.device, x.dims()[0], self.at_once, |tokens| {
                 let (x, a) = (x.clone().slice([tokens.clone(), 0..width]), a.clone().slice([tokens, 0..width]));
-                let x = x + a.matmul(s.out.clone()) * gate.clone();
-                let hidden = self.gated(Self::modulate(x.clone(), shift, scale).matmul(s.widen.clone()));
-                [x + hidden.matmul(s.narrow.clone()) * last.clone()]
+                let x = x + out(a) * gate.clone();
+                let hidden = self.gated(widen(Self::modulate(x.clone(), shift, scale)));
+                [x + narrow(hidden) * last.clone()]
             })
         };
         let [for_image, for_text] = &step.double;
@@ -495,14 +509,17 @@ impl Network {
                 let x = state.joined.unwrap_or_else(|| Tensor::cat(vec![state.words.clone(), state.pictures.clone()], 0));
                 let [count, width] = x.dims();
                 let part = |x: &Tensor<2>, tokens: Range<usize>| x.clone().slice([tokens, 0..width]);
-                let [joint] =
-                    by_tokens(&self.device, count, self.at_once, |tokens| [Self::modulate(part(&x, tokens), shift, scale).matmul(query_key_value.clone())])?;
+                let [joint] = {
+                    let qkv = product(query_key_value);
+                    by_tokens(&self.device, count, self.at_once, |tokens| [qkv(Self::modulate(part(&x, tokens), shift, scale))])?
+                };
                 let a = self.attend(self.split(joint, query_norm, key_norm));
                 self.wait_in_pieces()?;
+                let (widen, narrow) = (product(widen), product(narrow));
                 let [x] = by_tokens(&self.device, count, self.at_once, |tokens| {
                     let (x, a) = (part(&x, tokens.clone()), part(&a, tokens));
-                    let hidden = self.gated(Self::modulate(x.clone(), shift, scale).matmul(widen.clone()));
-                    [x + Tensor::cat(vec![a, hidden], 1).matmul(narrow.clone()) * gate.clone()]
+                    let hidden = self.gated(widen(Self::modulate(x.clone(), shift, scale)));
+                    [x + narrow(Tensor::cat(vec![a, hidden], 1)) * gate.clone()]
                 })?;
                 Ok(State { pictures: state.pictures, words: state.words, joined: Some(x) })
             }
@@ -532,13 +549,14 @@ impl Network {
         };
         let tokens = Tensor::<2>::from_data(TensorData::new([noisy, source].concat(), [2 * squares, patch]), &self.device);
         self.device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
-        let mut state = State { pictures: tokens.matmul(self.image_in.clone()), words: text.clone(), joined: None };
+        let mut state = State { pictures: product(&self.image_in)(tokens), words: text.clone(), joined: None };
         let after = |block: &CardBlock, state: State, done: usize| -> Result<State, Fault> {
             if stop() {
                 return Err(Fault::Cancelled);
             }
             let state = self.run(block, state, &on_card)?;
             sync(&self.device, "a block")?;
+            crate::runner::ease_pressure(&self.device);
             progress(done);
             Ok(state)
         };
@@ -560,7 +578,7 @@ impl Network {
             None => state.pictures.slice([0..squares, 0..width]),
         };
         let [shift, scale] = &on_card.last;
-        let velocity = Self::modulate(drawn, shift, scale).matmul(self.image_out.clone());
+        let velocity = product(&self.image_out)(Self::modulate(drawn, shift, scale));
         let velocity = read(velocity, "reading the step back")?;
         self.device.memory_cleanup();
         if velocity.len() == noisy.len() { Ok(velocity) } else { Err(unfit()) }
@@ -590,9 +608,16 @@ mod tests {
         blocks.extend(nibbles(&|i| i % 16));
         blocks.extend(burn::tensor::f16::from_f32(-2.0).to_le_bytes());
         blocks.extend(nibbles(&|i| 15 - i / 2));
-        let data = part(Device::default().supports_dtype(FloatDType::F16), "a", Stored::Q4_0, &blocks, [2, 32]).unwrap();
-        let got = Tensor::<2>::from_data(data, &Device::default()).dequantize().into_data().try_into_vec::<f32>().unwrap();
+        let device = crate::runner::device();
+        let data = part(device.supports_dtype(FloatDType::F16), "a", Stored::Q4_0, &blocks, [2, 32]).unwrap();
+        let weight = matrix(&data, &device);
+        let got = weight.clone().dequantize().into_data().try_into_vec::<f32>().unwrap();
         let want: Vec<f32> = (0..32).map(|i| ((i % 16) as f32 - 8.0) * 0.5).chain((0..32).map(|i| ((15 - i / 2) as f32 - 8.0) * -2.0)).collect();
         assert_eq!(got, want);
+
+        let input: Vec<_> = (0..32).map(|i| (i % 3) as f32 - 1.0).collect();
+        let expected: Vec<_> = want.as_chunks::<32>().0.iter().map(|row| dot(row, &input)).collect();
+        let x = Tensor::from_data(TensorData::new(input, [1, 32]), &device);
+        assert_eq!(product(&weight)(x).into_data().try_into_vec::<f32>().unwrap(), expected);
     }
 }

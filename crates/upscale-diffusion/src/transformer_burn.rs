@@ -21,7 +21,7 @@
 //!
 //! The weights can also wait in the processor's memory ([`HostTransformer`]) and go to the card one block at a time
 //! during a step, so that on a graphics card with memory of its own the VAE has the card to itself while it works, and
-//! the step itself holds one block's weights rather than all of them (runner.rs).
+//! the step keeps at most one extra block in flight (runner.rs).
 
 use crate::config::{BRIDGE_BLOCK, Config, LATENT_CHANNELS};
 use crate::neighborhood::{Chunk, Neighborhood};
@@ -66,7 +66,7 @@ fn products(device: &Device, activations: FloatDType) -> FloatDType {
     if half(device, activations) { FloatDType::F16 } else { FloatDType::F32 }
 }
 
-/// A linear layer, `y = x Wᵀ + b`, with W kept transposed (`[in, out]`) and b as a row (`[1, out]`).
+/// A linear layer, `y = x Wᵀ + b`, with b as a row (`[1, out]`).
 enum Linear {
     /// 8-bit weights; the bias in f32. Multiplies in `products` (f32, or f16 where [`products`] says) and gives
     /// `output`, the activations' type.
@@ -76,21 +76,25 @@ enum Linear {
 }
 
 impl Linear {
-    /// `x`: `[tokens, in]`. The result `[tokens, out]` in the activations' type (quantized) or the layer's own.
-    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
-        match self {
-            Linear::Quantized { weight, bias, products, output } => {
-                let y = match products {
-                    FloatDType::F32 => x.cast(FloatDType::F32).matmul(weight.clone()),
-                    half => x.cast(*half).matmul(weight.clone()).cast(FloatDType::F32),
-                };
+    /// Expand once for all token batches in this phase of the block.
+    fn prepare(&self) -> impl Fn(Tensor<2>) -> Tensor<2> + '_ {
+        let weight = match self {
+            Self::Quantized { weight, products: FloatDType::F16, .. } if crate::runner::apple_vulkan() => {
+                weight.clone().dequantize().cast(FloatDType::F16).transpose()
+            }
+            Self::Quantized { weight, .. } => weight.clone().transpose(),
+            Self::Plain { weight, .. } => weight.clone(),
+        };
+        move |x| match self {
+            Self::Quantized { bias, products, output, .. } => {
+                let y = x.cast(*products).matmul(weight.clone()).cast(FloatDType::F32);
                 match bias {
                     Some(b) => y + b.clone(),
                     None => y,
                 }
                 .cast(*output)
             }
-            Linear::Plain { weight, bias, dtype } => {
+            Self::Plain { bias, dtype, .. } => {
                 let y = x.cast(*dtype).matmul(weight.clone());
                 match bias {
                     Some(b) => y + b.clone(),
@@ -98,6 +102,10 @@ impl Linear {
                 }
             }
         }
+    }
+
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        self.prepare()(x)
     }
 }
 
@@ -108,16 +116,28 @@ enum Projections {
 }
 
 impl Projections {
-    fn forward(&self, x: Tensor<2>) -> [Tensor<2>; 3] {
+    fn project(
+        &self,
+        device: &Device,
+        count: usize,
+        at_once: Option<usize>,
+        input: impl Fn(std::ops::Range<usize>) -> Tensor<2>,
+    ) -> Result<[Tensor<2>; 3], Fault> {
         match self {
             Projections::Separate(layers) => {
-                let [q, k, v] = layers.as_ref();
-                [q.forward(x.clone()), k.forward(x.clone()), v.forward(x)]
+                let [q, k, v] = layers.each_ref().map(Linear::prepare);
+                by_tokens(device, count, at_once, |tokens| {
+                    let x = input(tokens);
+                    [q(x.clone()), k(x.clone()), v(x)]
+                })
             }
             Projections::Joined(layer) => {
-                let y = layer.forward(x);
-                let [tokens, all] = y.dims();
-                [0, 1, 2].map(|i| y.clone().slice([0..tokens, i * all / 3..(i + 1) * all / 3]))
+                let joined = layer.prepare();
+                by_tokens(device, count, at_once, |tokens| {
+                    let y = joined(input(tokens));
+                    let [tokens, all] = y.dims();
+                    [0, 1, 2].map(|i| y.clone().slice([0..tokens, i * all / 3..(i + 1) * all / 3]))
+                })
             }
         }
     }
@@ -216,7 +236,7 @@ impl HostLinear {
         let row = |b: &TensorData| card::<1>(b, device).unsqueeze_dim::<2>(0);
         match self {
             HostLinear::Quantized { weight, bias } => Linear::Quantized {
-                weight: card::<2>(weight, device).transpose(),
+                weight: card::<2>(weight, device),
                 bias: bias.as_ref().map(row),
                 products: products(device, activations),
                 output: activations,
@@ -347,18 +367,9 @@ impl HostTransformer {
         })
     }
 
-    /// The velocity, as [`BurnTransformer::velocity`] gives it, with the blocks sent to `device` one at a time from
-    /// memory or the checked file. Each block's weights reach the card just before it runs and
-    /// leave it once it has, so the card holds one block (about 85 MB in 8 bits) instead of all fifty (4.2 GB). The
-    /// same weights reach the card once per step either way.
-    ///
-    /// Each block computes as it does on the card, to the bit, because no upload falls inside a stretch of the step's
-    /// queued work: Burn fuses each stretch as a whole, and an upload inside one splits it, so its kernels are fused
-    /// and chosen otherwise and round a little differently. The first block goes to the card, and is synced there,
-    /// before the step queues anything (the patches, the embedding and the first block are one stretch, as on the
-    /// card), and each later block once the block before it has finished. Uploading the first block in the step, after
-    /// the embedding was queued, put GitHub's macOS runner a few levels off on a third of a tile's values, run after
-    /// run, where Apple M4 and RTX 3070 cards were not.
+    /// Stream blocks from memory or the checked file. Each holds about 85 MB of 8-bit weights.
+    /// Upload the first before embedding. A mid-block upload splits Burn's fusion and changed rounding
+    /// on the macOS runner. Apple Vulkan can prepare the next block after dispatching the current one.
     pub(crate) fn velocity_block_by_block(
         &self,
         device: &Device,
@@ -434,11 +445,13 @@ fn scheme(device: &Device) -> QuantScheme {
 
 /// Splits Q8_0 blocks (an f16 scale, then 32 signed bytes) into values and scales; `None` unless they are exactly the
 /// blocks of `values` numbers.
-fn unpack(packed: &[u8], values: usize) -> Option<(Vec<i8>, Vec<f32>)> {
+fn unpack(packed: &[u8], values: usize, scale: ScaleDtype) -> Option<(Vec<i8>, Vec<f32>)> {
     if !values.is_multiple_of(32) || packed.len() != packed_row_bytes(values).ok()? {
         return None;
     }
-    let mut q = Vec::with_capacity(values);
+    // Burn appends the scales to this buffer. Leave room so it can keep the allocation.
+    let scale_bytes = if scale == ScaleDtype::F16 { 2 } else { 4 };
+    let mut q = Vec::with_capacity(values + values / 32 * scale_bytes);
     let mut scales = Vec::with_capacity(values / 32);
     for block in packed.as_chunks::<Q8_BLOCK_BYTES>().0 {
         let [lo, hi, rest @ ..] = block;
@@ -560,11 +573,9 @@ impl BlockReader for Reader<'_> {
 impl Reader<'_> {
     /// An 8-bit layer from its Q8_0 blocks, `[output, input / 32 × 34]` bytes.
     fn quantized(&mut self, name: &str, packed: &[u8], prefix: &str, input: usize, output: usize, bias: bool) -> Result<HostLinear, LoadError> {
-        let (values, scales) = unpack(packed, output * input).ok_or_else(|| WeightsError::Config(format!("{name} is not whole 8-bit blocks")))?;
+        let (values, scales) =
+            unpack(packed, output * input, self.scheme.scale_dtype()).ok_or_else(|| WeightsError::Config(format!("{name} is not whole 8-bit blocks")))?;
         let weight = TensorData::quantized(values, [output, input], self.scheme, &scales, None);
-        // Appending the scales grew the buffer to about twice the values; while the weights wait in the processor's
-        // memory between steps, a copy of exactly its bytes holds half as much.
-        let weight = TensorData::try_from_bytes_vec(weight.as_bytes().to_vec(), [output, input], weight.dtype()).unwrap_or(weight);
         let bias = if bias { Some(self.floats(&format!("{prefix}.bias"), [output])?) } else { None };
         Ok(HostLinear::Quantized { weight, bias })
     }
@@ -691,18 +702,18 @@ impl BurnTransformer {
         let (w, t, d) = (self.width, self.tokens(), self.head);
         let m = b.modulation.clone().slice([row..row + 1, 0..6 * w]);
         let part = |j: usize| m.clone().slice([0..1, j * w..(j + 1) * w]);
-        let [q, k, v] =
-            by_tokens(&self.device, t, self.at_once, |tokens| b.projections.forward(self.modulate(x.clone().slice([tokens, 0..w]), part(0), part(1))))?;
+        let [q, k, v] = b.projections.project(&self.device, t, self.at_once, |tokens| self.modulate(x.clone().slice([tokens, 0..w]), part(0), part(1)))?;
         let (q, k, v) = (self.heads(q, Some(&b.query_norm)), self.heads(k, Some(&b.key_norm)), self.heads(v, None));
         let h = q.dims()[1];
         let a = self.attention(q, k, v).reshape([h, t, d]).swap_dims(0, 1).reshape([t, h * d]);
+        let (out, ff_in, ff_out) = (b.out.prepare(), b.ff_in.prepare(), b.ff_out.prepare());
         let [x] = by_tokens(&self.device, t, self.at_once, |tokens| {
             let (x, a) = (x.clone().slice([tokens.clone(), 0..w]), a.clone().slice([tokens, 0..h * d]));
-            let x = self.residual(x, b.out.forward(a), part(2));
+            let x = self.residual(x, out(a), part(2));
             let x = (x.cast(FloatDType::F32) + b.bias.clone().slice([row..row + 1, 0..w])).cast(self.carried);
             let n = self.modulate(x.clone(), part(3), part(4));
-            let f = gelu(b.ff_in.forward(n).cast(FloatDType::F32)).cast(self.activations);
-            [self.residual(x, b.ff_out.forward(f), part(5))]
+            let f = gelu(ff_in(n).cast(FloatDType::F32)).cast(self.activations);
+            [self.residual(x, ff_out(f), part(5))]
         })?;
         Ok(x)
     }
@@ -738,7 +749,8 @@ impl BurnTransformer {
         }
         let x = Tensor::<2>::from_data(TensorData::new(patches, [g * g, 4 * c]), &self.device).cast(self.activations);
         let mut x = self.embed.forward(x).cast(self.carried);
-        for (i, b) in blocks.enumerate() {
+        let mut blocks = blocks.enumerate().peekable();
+        while let Some((i, b)) = blocks.next() {
             if stop() {
                 return Err(Fault::Cancelled);
             }
@@ -749,6 +761,11 @@ impl BurnTransformer {
                 })?;
             }
             x = self.block(b?.borrow(), x, row)?;
+            // Dispatch before reading the next block from disk on Apple Vulkan.
+            if self.blocks.is_empty() && crate::runner::apple_vulkan() {
+                self.device.flush().map_err(|e| Fault::Failed(format!("dispatching a block: {e:?}")))?;
+                blocks.peek();
+            }
             sync(&self.device, "a block")?;
             crate::runner::ease_pressure(&self.device);
             progress(i + 1, count);

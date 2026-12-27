@@ -722,11 +722,15 @@ fn matches_the_publishers_pipeline(version: Version, prefix: &str) {
         let bar = if model.computes_in_bf16() { MIN_PSNR } else { MIN_PSNR_F32 };
         for (scale, level) in [(4, 4), (2, 4), (1, 4), (4, 8)] {
             let side = 1024 / scale;
-            let ours = crop(&model.upscale_rgb(&scene(side), side, level).unwrap(), 128, 128, 256);
+            let input = scene(side);
+            let start = std::time::Instant::now();
+            let output = model.upscale_rgb(&input, side, level).unwrap();
+            let elapsed = start.elapsed();
+            let ours = crop(&output, 128, 128, 256);
             let theirs = decode(&std::fs::read(reference.join(format!("{prefix}x{scale}-c{level}.png"))).unwrap()).unwrap();
             let theirs = theirs.convert(ChannelLayout::Rgb, craft::image_codecs::SampleType::U8).into_data();
             let db = psnr(&ours, &theirs);
-            eprintln!("{version:?}, {engine:?}: x{scale} at strength {level}: {db:.2} dB from the publisher's pipeline (at least {bar} dB)");
+            eprintln!("{version:?}, {engine:?}: x{scale} at strength {level} in {elapsed:?}, {db:.2} dB from the publisher's pipeline (at least {bar} dB)");
             assert!(db >= bar, "{version:?}, {engine:?}: x{scale} at strength {level}: {db:.2} dB");
         }
     }
