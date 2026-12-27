@@ -1546,7 +1546,7 @@ pub fn run(services: Services, open: Vec<PathBuf>) -> Result<(), String> {
     // The app draws its own title bar (the cube and the name); `REPIXEL_TITLEBAR=system` gives the system's back.
     let frame = policy::decide_for(Prefix::new("REPIXEL"), policy::Backend::from_env(), policy::TitleBarPref::Integrated);
     let spec = AppSpec::new(APP_ID, "RePixel", Defaults::new(WINDOW, WINDOW_MIN)).placement(Arc::new(Mutex::new(placement))).frame(frame);
-    crate::start::run(spec, services, move |ctx: &Context, engine, statuses| {
+    crate::start::run(spec, services, open, move |ctx: &Context, engine, statuses, open| {
         let mut app = RePixelApp::with_models(engine, tr, statuses).with_settings(settings).with_host(ctx).with_system_menus(ctx);
         if !open.is_empty() {
             app.open_dropped(open);
