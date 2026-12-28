@@ -22,7 +22,7 @@
 
 use crate::config::{BRIDGE_BLOCK, Config, LATENT_CHANNELS};
 use crate::neighborhood::{Chunk, Neighborhood};
-use crate::quantize::Q8_BLOCK_BYTES;
+use crate::quantize::packed_row_bytes;
 use crate::weights::{Dtype, Weights, WeightsError};
 use crate::{Fault, LoadError};
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, ggml_file};
@@ -196,7 +196,7 @@ impl Reader<'_> {
         }
         // The shape check makes the bytes exactly the blocks of an `output × input` weight, which Candle reads as
         // they are.
-        let (_, bytes) = self.weights.bytes(name, &[output, input / 32 * Q8_BLOCK_BYTES])?;
+        let (_, bytes) = self.weights.bytes(name, &[output, packed_row_bytes(input)?])?;
         let q = ggml_file::qtensor_from_ggml(GgmlDType::Q8_0, &bytes, vec![output, input], self.device)?;
         let bias = if bias { Some(self.tensor(&format!("{prefix}.bias"), &[output])?.to_dtype(DType::F32)?) } else { None };
         Ok(Linear::Quantized { matmul: QMatMul::from_qtensor(q)?, bias })
@@ -251,9 +251,6 @@ impl Transformer {
                 modulation: r.tensor(&format!("{p}.visual_modulation_table"), &[timesteps, 6 * width])?,
                 bias: r.f32(&format!("{p}.xattn_bias_table"), &[timesteps, width])?,
             });
-        }
-        if r.weights.has(&format!("visual_transformer_blocks.{}.self_attention.out_layer.weight", config.num_visual_blocks)) {
-            return Err(WeightsError::Config("the weights have more blocks than the configuration".to_owned()).into());
         }
         let bridge =
             if light { Some(Bridge { layer: r.linear("bridge", width, width, false, Kind::Bf16)?, bias: r.f32("bridge_bias", &[width])? }) } else { None };

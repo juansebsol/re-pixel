@@ -449,6 +449,18 @@ pub(crate) fn fine_detail_q8_file(version: FineDetailVersion) -> ModelFile {
     }
 }
 
+fn large_requirements(version: FineDetailVersion) -> &'static str {
+    match version {
+        _ if cfg!(target_os = "macos") => "Needs a Mac with Apple silicon and at least 16 GB of memory.",
+        FineDetailVersion::Full if cfg!(target_os = "linux") => "Needs 15 GiB of reported system memory. Dedicated GPUs need 4 GB of VRAM.",
+        FineDetailVersion::Light if cfg!(target_os = "linux") => {
+            "Needs 15 GiB of reported memory on shared GPUs, or 7 GiB with a dedicated 4 GB graphics card."
+        }
+        FineDetailVersion::Full => "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory.",
+        FineDetailVersion::Light => "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 8 GB of memory.",
+    }
+}
+
 /// The tool that runs `version` of Fine detail: capability `image.upscale`, one source tile in, run on the graphics card by
 /// Candle and Burn. Its three files come from the publisher when the person asks; the transformer is converted to RePixel's
 /// 8-bit file when it is installed, then deleted. Both versions run with the same VAE, whose one file they share.
@@ -510,11 +522,7 @@ pub fn fine_detail_feature(version: FineDetailVersion) -> Result<Feature, String
              features the picture never had.",
         ),
     };
-    let needs = match version {
-        _ if cfg!(target_os = "macos") => "Needs a Mac with Apple silicon and at least 16 GB of memory.",
-        FineDetailVersion::Full => "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory.",
-        FineDetailVersion::Light => "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 8 GB of memory.",
-    };
+    let needs = large_requirements(version);
     let needs = format!("{needs} The transformer is converted to 8 bits when it is installed.");
     Ok(Feature {
         id: role.to_owned(),
@@ -581,11 +589,7 @@ pub fn dust_feature() -> Result<Feature, String> {
         "black-forest-labs/FLUX.2-klein-4B",
         "The model's own VAE, by Black Forest Labs.",
     );
-    let needs = if cfg!(target_os = "macos") {
-        "Needs a Mac with Apple silicon and at least 16 GB of memory."
-    } else {
-        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
-    };
+    let needs = large_requirements(FineDetailVersion::Full);
     let mut feature = upscale_tool(
         crate::DUST_ROLE,
         "Remove dust and scratches",

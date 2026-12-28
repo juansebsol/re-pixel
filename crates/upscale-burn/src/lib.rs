@@ -29,7 +29,8 @@ mod plksr;
 mod rrdb;
 mod runner;
 
-pub use blend::{GENERAL_WEIGHTS, WEAK_DENOISE_WEIGHTS, blend_weights};
+pub use blend::{GENERAL_WEIGHTS, WEAK_DENOISE_WEIGHTS, blend_weights, denoise_compatible};
+pub use dat::PhotoLayout;
 pub use gfpgan::FACE_SIDE;
 pub use net::NetError;
 pub use runner::{
@@ -57,6 +58,15 @@ pub const WEB_PHOTO_LABEL: &str = "4xNomosWebPhoto RealPLKSR (4\u{d7}), by Phili
 /// The largest tile the web-photo model takes, in pixels: its activations are about four times the first model's
 /// per pixel, and a picture that fits runs whole (no blended seams).
 pub const WEB_PHOTO_MAX_PIXELS: u64 = 768 * 768;
+// The published models have a 128-channel mixer. Imports can be wider.
+const PLKSR_BYTES_PER_PIXEL: u64 = 128 * 4;
+
+/// Largest tile for RealPLKSR. No file means the published layout. An unreadable header allows no tiles.
+pub fn plksr_max_pixels(weights: Option<&std::path::Path>) -> u64 {
+    let Some(stride) = weights.map_or(Some(PLKSR_BYTES_PER_PIXEL), |path| plksr::activation_bytes(path, Some(4))) else { return 0 };
+    pixels_for_buffer(WEB_PHOTO_MAX_PIXELS, stride, repixel_gpu::linux_buffer_bytes())
+}
+
 /// The overlap its blended tiles fade across, in source pixels.
 pub const WEB_PHOTO_OVERLAP: u32 = 32;
 /// The text model's id: asterixcool's 2x_Text2HD v1, the same network as the web-photo model (RealPLKSR) with weights
@@ -86,6 +96,45 @@ pub const RRDB_LABEL: &str = "Real-ESRGAN x4plus (4\u{d7})";
 /// The largest tile it takes, in pixels: at four times the size its last layers hold 64 features for each of sixteen
 /// output pixels per input pixel, three such tensors alive at once (about 1.8 GB at this size).
 pub const RRDB_MAX_PIXELS: u64 = 384 * 384;
+
+// The last 4× layer needs 64 floats at each output pixel, or 576 MiB for a full tile.
+const RRDB_BYTES_PER_PIXEL: u64 = 4 * 4 * 64 * 4;
+
+fn pixels_for_buffer(max: u64, bytes_per_pixel: u64, limit: Option<u64>) -> u64 {
+    limit.map_or(max, |bytes| max.min(bytes / bytes_per_pixel))
+}
+
+/// General and Art can use a different feature width when imported.
+pub fn srvgg_max_pixels(weights: &std::path::Path) -> u64 {
+    let Some(stride) = net::activation_bytes(weights, Some(4)) else { return 0 };
+    pixels_for_buffer(MAX_INPUT_PIXELS, stride, repixel_gpu::linux_buffer_bytes())
+}
+
+/// Largest Photo Fast tile that fits the selected device.
+pub fn rrdb_max_pixels() -> u64 {
+    pixels_for_buffer(RRDB_MAX_PIXELS, RRDB_BYTES_PER_PIXEL, repixel_gpu::linux_buffer_bytes())
+}
+
+#[test]
+fn photo_fast_rounds_down_to_whole_pixels_and_caps_the_tile() {
+    let rrdb_pixels_for_buffer = |bytes| pixels_for_buffer(RRDB_MAX_PIXELS, RRDB_BYTES_PER_PIXEL, Some(bytes));
+    let bytes = 512 << 20;
+    let pixels = bytes / (16 * 64 * 4);
+    assert_eq!(rrdb_pixels_for_buffer(bytes - 1), pixels - 1);
+    assert_eq!(rrdb_pixels_for_buffer(bytes), pixels);
+    assert_eq!(rrdb_pixels_for_buffer(bytes + 1), pixels);
+    assert_eq!(rrdb_pixels_for_buffer(u64::MAX), RRDB_MAX_PIXELS);
+}
+
+#[test]
+fn fallback_tiles_fit_the_opengl_buffer() {
+    for (max, stride) in [(MAX_INPUT_PIXELS, 64 * 4), (WEB_PHOTO_MAX_PIXELS, PLKSR_BYTES_PER_PIXEL), (RRDB_MAX_PIXELS, RRDB_BYTES_PER_PIXEL)] {
+        let limit = 128 << 20;
+        let pixels = pixels_for_buffer(max, stride, Some(limit));
+        assert!(pixels * stride <= limit && (pixels + 1) * stride > limit);
+        assert_eq!(pixels_for_buffer(max, stride, None), max);
+    }
+}
 
 /// The face restorer's id: TencentARC's GFPGAN v1.4.
 pub const FACE_MODEL_ID: &str = "gfpgan-v1.4";

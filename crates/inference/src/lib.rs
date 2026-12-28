@@ -37,19 +37,20 @@ pub use feature::{
 pub use feature::{DUST_LABEL, FINE_DETAIL_LABEL, FINE_DETAIL_LIGHT_REVISION, FINE_DETAIL_Q8_BYTES, FINE_DETAIL_REVISION, dust_feature, fine_detail_feature};
 pub use folder::{InstalledElsewhere, ModelsFolder};
 pub use repixel_core::{FineDetailVersion, UpscaleModel};
-pub use room::{FINE_DETAIL_LIGHT_MIN_PC_MEMORY, FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard, computer_memory};
+pub use room::{FINE_DETAIL_LIGHT_MIN_PC_MEMORY, FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard, computer_memory, reported_gib};
 pub use tile::{TileJob, TilePoll};
 
 pub use craft_ai_client::RoleStatus;
-use craft_ai_client::{AiClient, EngineRegistry, LocalEnabled, ProviderFactory, ToolDesk};
+use craft_ai_client::{AiClient, EngineRegistry, LocalEnabled, LocalRoute, Plan, ProviderFactory, ToolDesk};
 use craft_ai_core::{AppId, Binding, CapabilityId, ConsentLedger, InputRole, Payload, Request, Role, RoleId};
 use craft_ai_features::Feature;
 use craft_ai_native::secrets::EnvStore;
 use craft_ai_native::shared::SharedStore;
+use repixel_upscale_burn::PhotoLayout;
 use repixel_upscale_diffusion::Edit;
 use room::Large;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use thiserror::Error;
 
 /// The id RePixel uses with the shared AI layer (`[a-z0-9-]`, also the agents' app id).
@@ -128,6 +129,30 @@ pub struct Tiling {
     pub max_pixels: u64,
     /// Whether tiles are blended rather than joined exactly.
     pub blends: bool,
+}
+
+impl Tiling {
+    /// Leave enough pixels between the two margins to make progress across the image.
+    pub fn usable_edge(self) -> Option<u32> {
+        let edge = self.max_pixels.isqrt();
+        let minimum_core = if self.blends { 17 } else { 16 };
+        (edge >= 2 * u64::from(self.context) + minimum_core).then_some(edge as u32)
+    }
+
+    fn srvgg(layout: repixel_upscale_candle::SrvggLayout, path: &Path, gpu: bool) -> Self {
+        let max_pixels = if layout.scale != 4 {
+            0
+        } else if gpu {
+            repixel_upscale_burn::srvgg_max_pixels(path)
+        } else {
+            layout.max_pixels
+        };
+        Self { context: layout.context, max_pixels, blends: false }
+    }
+
+    fn web_photo(max_pixels: u64) -> Self {
+        Self { context: repixel_upscale_burn::WEB_PHOTO_OVERLAP, max_pixels, blends: true }
+    }
 }
 
 /// What an install did.
@@ -237,6 +262,173 @@ fn factory() -> ProviderFactory {
     factory
 }
 
+#[derive(PartialEq, Eq)]
+struct Weights {
+    primary: FileStamp,
+    denoise: Option<FileStamp>,
+    fine_detail: Option<(FileStamp, FileStamp)>,
+}
+
+impl Weights {
+    fn read(model: UpscaleModel, path: &Path) -> Option<Self> {
+        let primary = FileStamp::read(path)?;
+        let denoise = denoise_path(path).and_then(|p| FileStamp::read(&p));
+        let fine_detail = if let Some(version) = FineDetailVersion::of(model) {
+            let files = feature::fine_detail_files(version);
+            if repixel_upscale_diffusion::Version::of(path) != files {
+                return None;
+            }
+            let (original, packed, config_size) = match version {
+                FineDetailVersion::Full => (feature::FINE_DETAIL_TRANSFORMER_BYTES, feature::FINE_DETAIL_Q8_BYTES, feature::FINE_DETAIL_CONFIG_BYTES),
+                FineDetailVersion::Light => {
+                    (feature::FINE_DETAIL_LIGHT_TRANSFORMER_BYTES, feature::FINE_DETAIL_LIGHT_Q8_BYTES, feature::FINE_DETAIL_LIGHT_CONFIG_BYTES)
+                }
+            };
+            // Only RePixel's standard filenames identify the precision.
+            let size_matches = if path.ends_with(files.transformer_file()) {
+                primary.len == original
+            } else if path.ends_with(files.quantized_file()) {
+                primary.len == packed
+            } else {
+                primary.len == original || primary.len == packed
+            };
+            if !size_matches {
+                return None;
+            }
+            let decoder = path.with_file_name(repixel_upscale_diffusion::VAE_FILE);
+            let config = path.with_file_name(files.config_file());
+            let stamps = (FileStamp::read(&decoder)?, FileStamp::read(&config)?);
+            if stamps.0.len != feature::FINE_DETAIL_VAE_BYTES || stamps.1.len != config_size {
+                return None;
+            }
+            // Metadata can be visible even when the model loader cannot open the file.
+            for file in [path, &decoder, &config] {
+                std::fs::File::open(file).ok()?;
+            }
+            Some(stamps)
+        } else {
+            None
+        };
+        Some(Self { primary, denoise, fine_detail })
+    }
+}
+
+fn denoise_path(weights: &Path) -> Option<PathBuf> {
+    (weights.file_name()? == repixel_upscale_candle::GENERAL_WEIGHTS).then(|| weights.with_file_name(repixel_upscale_candle::WEAK_DENOISE_WEIGHTS))
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            identity,
+        })
+    }
+}
+
+struct TileLimit {
+    route: LocalRoute,
+    weights: Weights,
+    limit: ModelLimit,
+}
+
+#[derive(Clone, Copy)]
+enum ModelLimit {
+    Pixels(u64),
+    Photo(PhotoLayout),
+    Srvgg { tiling: Tiling, denoise: bool },
+}
+
+impl ModelLimit {
+    fn published(model: UpscaleModel) -> Self {
+        match model {
+            UpscaleModel::General | UpscaleModel::Art => Self::Pixels(MAX_TILE_PIXELS),
+            UpscaleModel::Photo => Self::Photo(PhotoLayout::published()),
+            UpscaleModel::WebPhoto | UpscaleModel::Text => Self::Pixels(repixel_upscale_burn::plksr_max_pixels(None)),
+            UpscaleModel::PhotoFast => Self::Pixels(repixel_upscale_burn::rrdb_max_pixels()),
+            UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => Self::Pixels(u64::from(FINE_DETAIL_TILE * FINE_DETAIL_TILE)),
+        }
+    }
+
+    fn pixels(self) -> u64 {
+        match self {
+            Self::Pixels(n) => n,
+            Self::Srvgg { tiling, .. } => tiling.max_pixels,
+            Self::Photo(layout) => layout.max_pixels(),
+        }
+    }
+}
+
+/// Track the route and files across every tile and pass of one image.
+pub struct ModelRun<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+    inference: &'a Inference,
+    model: UpscaleModel,
+    selection: (LocalRoute, Weights),
+}
+
+const MODEL_CHANGED: &str = "The model changed during enhancement. Run the image again.";
+
+impl ModelRun<'_> {
+    /// Other processes can replace a file or change the selected route.
+    pub fn check(&self) -> Result<(), String> {
+        if self.inference.selection(self.model).as_ref() != Some(&self.selection) {
+            return Err(MODEL_CHANGED.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Submit only a plan for the device and model chosen at the start of the image.
+    pub fn start_tile_with(&self, rgb: Vec<u8>, w: u32, h: u32, denoise: Option<f32>, creativity: Option<u32>) -> Result<TileJob, InferenceError> {
+        let store = self.checked_store()?;
+        self.inference.submit_tile(self.model, rgb, (w, h), denoise, creativity, Some((self, store)))
+    }
+
+    fn checked_store(&self) -> Result<FileStamp, InferenceError> {
+        let store = FileStamp::read(&self.inference.store).ok_or_else(|| InferenceError::Run(MODEL_CHANGED.to_owned()))?;
+        self.check().map_err(InferenceError::Run)?;
+        Ok(store)
+    }
+
+    fn checked_plan(&self, store: FileStamp, mut plan: impl FnMut() -> Result<Plan, InferenceError>) -> Result<Plan, InferenceError> {
+        let mut candidate = plan();
+        // The plan hides the weights path. Discard it even if the original choice was restored.
+        if FileStamp::read(&self.inference.store) != Some(store) {
+            drop(candidate);
+            let retry = self.checked_store()?;
+            candidate = plan();
+            if FileStamp::read(&self.inference.store) != Some(retry) {
+                return Err(InferenceError::Run("AI settings kept changing. Run the image again.".to_owned()));
+            }
+        }
+        let candidate = candidate?;
+        let route = &self.selection.0;
+        if candidate.provider() != route.provider || candidate.disclosure().connection != route.connection || candidate.model() != &route.model {
+            return Err(InferenceError::Run(MODEL_CHANGED.to_owned()));
+        }
+        Ok(candidate)
+    }
+}
+
 /// RePixel's handle on the shared AI client.
 pub struct Inference {
     app: AppId,
@@ -245,6 +437,8 @@ pub struct Inference {
     photo: Role,
     photo_fast: Role,
     web_photo: Role,
+    tile_limits: Mutex<std::collections::HashMap<UpscaleModel, TileLimit>>,
+    upscaler_use: [RwLock<()>; UpscaleModel::EVERY.len()],
     art: Role,
     text: Role,
     repair: Role,
@@ -276,6 +470,8 @@ impl Inference {
             photo: photo_role()?,
             photo_fast: photo_fast_role()?,
             web_photo: web_photo_role()?,
+            tile_limits: Mutex::default(),
+            upscaler_use: Default::default(),
             art: art_role()?,
             text: text_role()?,
             repair: repair_role()?,
@@ -303,6 +499,8 @@ impl Inference {
             photo: photo_role()?,
             photo_fast: photo_fast_role()?,
             web_photo: web_photo_role()?,
+            tile_limits: Mutex::default(),
+            upscaler_use: Default::default(),
             art: art_role()?,
             text: text_role()?,
             repair: repair_role()?,
@@ -329,6 +527,34 @@ impl Inference {
         }
     }
 
+    fn selection(&self, model: UpscaleModel) -> Option<(LocalRoute, Weights)> {
+        let route = self.client.local_route_for(self.role(model)).ok()??;
+        let weights = Weights::read(model, Path::new(route.file.as_deref()?))?;
+        Some((route, weights))
+    }
+
+    fn installing(&self, model: UpscaleModel) -> Result<std::sync::RwLockWriteGuard<'_, ()>, InferenceError> {
+        self.upscaler_use[model as usize].try_write().map_err(|_| InferenceError::Install("Wait for enhancement or model installation to finish.".to_owned()))
+    }
+
+    /// Keep installs out of the interval between the first and last tiles.
+    pub fn begin_run(&self, model: UpscaleModel) -> Result<ModelRun<'_>, String> {
+        let guard = self.upscaler_use[model as usize].try_read().map_err(|_| "Wait for model installation to finish.")?;
+        let selection = self.selection(model).ok_or("Cannot read the selected model file.")?;
+        Ok(ModelRun { _guard: guard, inference: self, model, selection })
+    }
+
+    /// Check dedicated VRAM once per run. Shared GPUs use system memory.
+    pub fn before_run(&self, model: UpscaleModel) -> Result<(), String> {
+        if model.is_fine_detail()
+            && room::System::here() == room::System::LinuxDedicated
+            && let Some(card) = card::this_card()
+        {
+            return room::fine_detail_run_fits(&card.name, card::available_now());
+        }
+        Ok(())
+    }
+
     /// Whether `model` can run now, as the shared client resolves its tool. Fine detail is unavailable where this
     /// computer does not meet its requirements, whatever the shared store holds ([`room`]).
     pub fn status(&self, model: UpscaleModel) -> UpscaleStatus {
@@ -336,6 +562,15 @@ impl Inference {
             return UpscaleStatus::Unavailable { reason };
         }
         match self.client.status(self.role(model)) {
+            RoleStatus::Ready(_) if model.is_fine_detail() && self.selection(model).is_none() => UpscaleStatus::Unavailable {
+                reason: format!("{} has a missing, unreadable or incorrectly sized file. Download the model again.", model.label()),
+            },
+            RoleStatus::Ready(_)
+                if matches!(model, UpscaleModel::Photo | UpscaleModel::WebPhoto | UpscaleModel::General | UpscaleModel::Art)
+                    && self.tiling(model).usable_edge().is_none() =>
+            {
+                UpscaleStatus::Unavailable { reason: format!("{} needs valid 4× weights and enough memory for one tile.", model.label()) }
+            }
             RoleStatus::Ready(ready) => UpscaleStatus::Ready { connection: model_name(ready.connection_label), model: model_name(ready.model_label) },
             RoleStatus::Unavailable { reason } => UpscaleStatus::Unavailable { reason },
         }
@@ -351,7 +586,7 @@ impl Inference {
 
     /// How the repair model's tiles are cut: blended, as the other RealPLKSR models.
     pub fn repair_tiling(&self) -> Tiling {
-        Tiling { context: repixel_upscale_burn::WEB_PHOTO_OVERLAP, max_pixels: repixel_upscale_burn::WEB_PHOTO_MAX_PIXELS, blends: true }
+        Tiling { context: repixel_upscale_burn::WEB_PHOTO_OVERLAP, max_pixels: repixel_upscale_burn::plksr_max_pixels(None), blends: true }
     }
 
     /// Starts one tile of compression repair (`w × h` RGB8 in, the same size out) as a job of the shared client.
@@ -466,11 +701,10 @@ impl Inference {
     }
 
     /// The version Fine detail runs before anyone chooses one: the full one where it is installed and this computer has the
-    /// memory for it, or else the light one where that is installed; with neither, the one for this computer's memory. Opens
-    /// no graphics card, so it is quick.
+    /// memory for it, or else the light one where that is installed; with neither, the one for this computer's memory.
     pub fn fine_detail_version(&self) -> FineDetailVersion {
         let recommended = recommended_fine_detail();
-        let installed = |v: &FineDetailVersion| self.running_file(self.role(v.model())).is_some();
+        let installed = |v: &FineDetailVersion| self.selection(v.model()).is_some();
         let fit = FineDetailVersion::ALL.into_iter().filter(|v| *v == FineDetailVersion::Light || *v == recommended);
         fit.into_iter().find(installed).unwrap_or(recommended)
     }
@@ -498,6 +732,7 @@ impl Inference {
         checked: bool,
         models: &Path,
     ) -> Result<Downloaded, InferenceError> {
+        let _guard = self.installing(version.model())?;
         let install = |e: String| InferenceError::Install(e);
         let what = Downloadable::Upscaler(version.model());
         let its = feature::fine_detail_files(version);
@@ -578,16 +813,9 @@ impl Inference {
         self.devices_of(self.role(model))
     }
 
-    /// Whether the General model's weak-denoise weights sit beside its installed file, so its denoise strength can
-    /// change.
+    /// Whether General can blend the installed companion with its current weights.
     pub fn denoise_available(&self) -> bool {
-        [repixel_upscale_burn::ENGINE, repixel_upscale_candle::ENGINE].iter().any(|engine| {
-            self.client
-                .local_file_for(&self.upscale, engine)
-                .ok()
-                .flatten()
-                .is_some_and(|weights| weights.with_file_name(repixel_upscale_candle::WEAK_DENOISE_WEIGHTS).is_file())
-        })
+        matches!(self.model_limit(UpscaleModel::General), ModelLimit::Srvgg { denoise: true, .. })
     }
 
     /// Where the face tool runs on this computer, in a few words ("Metal GPU").
@@ -606,26 +834,61 @@ impl Inference {
         }
     }
 
+    // The desktop keeps one runner across images. Reuse its limit until the selected file changes.
+    fn model_limit(&self, model: UpscaleModel) -> ModelLimit {
+        use ModelLimit::{Photo, Pixels};
+        let route = match self.client.local_route_for(self.role(model)) {
+            Ok(Some(route)) => route,
+            Ok(None) => return ModelLimit::published(model),
+            Err(_) => return Pixels(0),
+        };
+        let Some(path) = route.file.as_deref().map(Path::new) else { return Pixels(0) };
+        let Some(weights) = Weights::read(model, path) else { return Pixels(0) };
+        let mut cached = self.tile_limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = cached.get(&model)
+            && last.route == route
+            && last.weights == weights
+        {
+            return last.limit;
+        }
+        // A failed check on another device can clear the limit while this model stays loaded.
+        self.client.unload_model(&route.connection, &route.model);
+        cached.remove(&model);
+        let gpu = route.provider == repixel_upscale_burn::ENGINE;
+        let limit = match model {
+            UpscaleModel::Photo => PhotoLayout::from_weights(path).map_or(Pixels(0), Photo),
+            UpscaleModel::WebPhoto => Pixels(repixel_upscale_burn::plksr_max_pixels(Some(path))),
+            UpscaleModel::Text | UpscaleModel::PhotoFast | UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => ModelLimit::published(model),
+            UpscaleModel::General | UpscaleModel::Art => {
+                // A file replaced outside RePixel can keep a valid header and contain NaNs.
+                let Ok(layout) = repixel_upscale_candle::check_weights(path) else { return Pixels(0) };
+                let tiling = Tiling::srvgg(layout, path, gpu);
+                let denoise = model == UpscaleModel::General
+                    && weights.denoise.is_some()
+                    && tiling.usable_edge().is_some()
+                    && repixel_upscale_burn::denoise_compatible(path, gpu);
+                ModelLimit::Srvgg { tiling, denoise }
+            }
+        };
+        if limit.pixels() > 0 {
+            cached.insert(model, TileLimit { route, weights, limit });
+        }
+        limit
+    }
+
     /// How tiles of `model` are cut: the context around each (exact for General, the blend overlap for the web-photo
     /// model), the largest tile, and whether tiles are blended (the web-photo model normalises over the whole tile).
     pub fn tiling(&self, model: UpscaleModel) -> Tiling {
+        let limit = self.model_limit(model);
+        let max_pixels = limit.pixels();
         match model {
-            // The art model is the same network with half the layers: the General model's context covers it.
-            UpscaleModel::General | UpscaleModel::Art => {
-                Tiling { context: repixel_upscale_candle::RECEPTIVE_RADIUS, max_pixels: MAX_TILE_PIXELS, blends: false }
-            }
-            UpscaleModel::WebPhoto | UpscaleModel::Text => {
-                Tiling { context: repixel_upscale_burn::WEB_PHOTO_OVERLAP, max_pixels: repixel_upscale_burn::WEB_PHOTO_MAX_PIXELS, blends: true }
-            }
-            // Its receptive field is far wider than any tile's context: tiles are blended across their overlap.
-            // The channel attention sees the whole tile: tiles are blended across their overlap.
-            UpscaleModel::Photo => Tiling { context: repixel_upscale_burn::PHOTO_OVERLAP, max_pixels: repixel_upscale_burn::PHOTO_MAX_PIXELS, blends: true },
-            // Its receptive field is far wider than any tile's context: tiles are blended across their overlap.
-            UpscaleModel::PhotoFast => Tiling { context: repixel_upscale_burn::PHOTO_OVERLAP, max_pixels: repixel_upscale_burn::RRDB_MAX_PIXELS, blends: true },
-            // Fixed windows ([`Inference::windows`]), blended; the largest is the 1× window.
-            UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => {
-                Tiling { context: 0, max_pixels: u64::from(FINE_DETAIL_TILE * FINE_DETAIL_TILE), blends: true }
-            }
+            UpscaleModel::General | UpscaleModel::Art => match limit {
+                ModelLimit::Srvgg { tiling, .. } => tiling,
+                _ => Tiling { context: repixel_upscale_candle::RECEPTIVE_RADIUS, max_pixels, blends: false },
+            },
+            UpscaleModel::WebPhoto | UpscaleModel::Text => Tiling::web_photo(max_pixels),
+            UpscaleModel::Photo | UpscaleModel::PhotoFast => Tiling { context: repixel_upscale_burn::PHOTO_OVERLAP, max_pixels, blends: true },
+            UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => Tiling { context: 0, max_pixels, blends: true },
         }
     }
 
@@ -665,10 +928,7 @@ impl Inference {
 
     /// Whether upscaling can run now, as the shared client resolves it.
     pub fn upscale_status(&self) -> UpscaleStatus {
-        match self.role_status() {
-            RoleStatus::Ready(ready) => UpscaleStatus::Ready { connection: model_name(ready.connection_label), model: model_name(ready.model_label) },
-            RoleStatus::Unavailable { reason } => UpscaleStatus::Unavailable { reason },
-        }
+        self.status(UpscaleModel::General)
     }
 
     /// Where the General model runs on this computer, in a few words ("Metal GPU", "Metal GPU + CPU").
@@ -676,15 +936,9 @@ impl Inference {
         self.devices_for(UpscaleModel::General)
     }
 
-    /// Whether installs make the graphics-card route RePixel's choice: where it was measured (macOS) and a card
-    /// answers now. Elsewhere it is registered as a choice but not preferred until it is measured there.
-    fn prefers_gpu() -> bool {
-        cfg!(target_os = "macos") && repixel_upscale_burn::graphics_card_answers()
-    }
-
     /// How many pixels of real context a tile needs around the part it keeps, so tiles join without seams.
     pub fn tile_context(&self) -> u32 {
-        repixel_upscale_candle::RECEPTIVE_RADIUS
+        self.tiling(UpscaleModel::General).context
     }
 
     /// Registers `feature`'s `engine` route, reading `weights`, for `role` through the shared tool desk. A choice that
@@ -703,6 +957,7 @@ impl Inference {
         if store.apps.get(&self.app).is_some_and(|app| app.overrides.iter().any(stale)) {
             self.client.bind(role, &enabled.connection, &enabled.model).map_err(|e| e.to_string())?;
         }
+        self.client.unload_model(&enabled.connection, &enabled.model);
         Ok(enabled)
     }
 
@@ -791,26 +1046,35 @@ impl Inference {
     /// models folder `models` without executing it) or a converted safetensors file, registered where it is, on both
     /// routes.
     fn install_srvgg(&self, which: UpscaleModel, file: &Path, models: &Path) -> Result<Installed, InferenceError> {
+        let _guard = self.installing(which)?;
         let install = |e: String| InferenceError::Install(e);
         let extension = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         let (weights_file, label, feature) = match which {
             UpscaleModel::Art => (ART_WEIGHTS_FILE, ART_LABEL, art_feature()),
             _ => (WEIGHTS_FILE, repixel_upscale_candle::MODEL_LABEL, upscale_feature()),
         };
-        let weights = match extension.as_deref() {
+        let card = repixel_upscale_burn::graphics_card_answers();
+        let check = |path: &Path| {
+            // Candle converts mixed precision to f32. Burn needs every active tensor stored as f32.
+            let layout = repixel_upscale_candle::check_weights(path).map_err(|e| install(e.to_string()))?;
+            let burn = card && Tiling::srvgg(layout, path, true).usable_edge().is_some();
+            let candle = Tiling::srvgg(layout, path, false).usable_edge().is_some();
+            if burn || candle { Ok((burn, candle)) } else { Err(install(format!("{} needs valid 4× weights and enough memory for one tile.", which.label()))) }
+        };
+        let (weights, (burn, candle)) = match extension.as_deref() {
             Some("pth") => {
                 self.refuse_second_copy(Downloadable::Upscaler(which), models)?;
                 let folder = models.join(WEIGHTS_FOLDER);
                 std::fs::create_dir_all(&folder).map_err(|e| install(format!("the models folder could not be made: {}", e.kind())))?;
+                let staging = tempfile::tempdir_in(&folder).map_err(|e| install(e.kind().to_string()))?;
+                let staged = staging.path().join(weights_file);
+                repixel_upscale_candle::pth_to_safetensors(file, &staged).map_err(|e| install(e.to_string()))?;
+                let routes = check(&staged)?;
                 let out = folder.join(weights_file);
-                repixel_upscale_candle::pth_to_safetensors(file, &out).map_err(|e| install(e.to_string()))?;
-                out
+                std::fs::rename(staged, &out).map_err(|e| install(e.kind().to_string()))?;
+                (out, routes)
             }
-            Some("safetensors") => {
-                // The runner refuses anything that is not this network; check now rather than at the first run.
-                repixel_upscale_candle::check_weights(file).map_err(|e| install(e.to_string()))?;
-                file.to_path_buf()
-            }
+            Some("safetensors") => (file.to_path_buf(), check(file)?),
             _ => return Err(install("choose the model's .pth or .safetensors file".to_owned())),
         };
         let weights = std::path::absolute(&weights).map_err(|e| install(e.kind().to_string()))?;
@@ -818,34 +1082,24 @@ impl Inference {
             self.install_weak_denoise(file, &weights, models)?;
         }
         let feature = feature.map_err(install)?;
-        // Both routes read the same file. The preferred one is registered first, so it is the one bound when the tool
-        // had no choice yet.
-        let gpu = Inference::prefers_gpu();
-        let card = repixel_upscale_burn::graphics_card_answers();
-        let mut engines = vec![repixel_upscale_candle::ENGINE];
-        if card {
-            engines.insert(usize::from(!gpu), repixel_upscale_burn::ENGINE);
+        let role = self.role(which);
+        let gpu = !candle || room::System::here().prefers_gpu(burn);
+        let (preferred, other) =
+            if gpu { (repixel_upscale_burn::ENGINE, repixel_upscale_candle::ENGINE) } else { (repixel_upscale_candle::ENGINE, repixel_upscale_burn::ENGINE) };
+        let enabled = self.register(role, &feature, preferred, &weights).map_err(install)?;
+        let mut bound = enabled.bound;
+        if burn && candle {
+            self.register(role, &feature, other, &weights).map_err(install)?;
         }
-        let mut bound = false;
-        let mut connections = Vec::new();
-        for engine in engines {
-            let enabled = self.register(self.role(which), &feature, engine, &weights).map_err(install)?;
-            bound |= enabled.bound;
-            connections.push((engine, enabled.connection, enabled.model));
+        // ToolDesk names native connections local-<feature>-<provider>. Leave custom choices alone.
+        if (gpu || !burn)
+            && let Ok(Some(route)) = self.client.local_route_for(role)
+            && route.connection.as_str() == format!("local-{}-{other}", feature.id)
+        {
+            self.client.bind(role, &enabled.connection, &enabled.model).map_err(|e| install(e.to_string()))?;
+            bound = true;
         }
-        // An earlier install may have left this model on its processor route as the tool's choice. Where the graphics
-        // card is preferred, RePixel's own choice moves to it; a model chosen elsewhere is never replaced.
-        if gpu {
-            let current = self.client.local_route_for(self.role(which)).ok().flatten();
-            let ours = |engine: &str| connections.iter().find(|(e, ..)| *e == engine).map(|(_, c, m)| (c.clone(), m.clone()));
-            if let (Some(route), Some((cpu, _)), Some((card_connection, model))) =
-                (current, ours(repixel_upscale_candle::ENGINE), ours(repixel_upscale_burn::ENGINE))
-                && route.connection == cpu
-            {
-                self.client.bind(self.role(which), &card_connection, &model).map_err(|e| install(e.to_string()))?;
-                bound = true;
-            }
-        }
+        self.tile_limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&which);
         Ok(Installed { which, model: label.to_owned(), weights, bound })
     }
 
@@ -859,7 +1113,7 @@ impl Inference {
         };
         let candidates = [source.with_file_name(&file.filename), models.join(&file.folder).join(&file.filename)];
         let Some(pth) = candidates.into_iter().find(|p| download::check(p, &file).is_ok()) else { return Ok(()) };
-        let out = weights.with_file_name(repixel_upscale_candle::WEAK_DENOISE_WEIGHTS);
+        let Some(out) = denoise_path(weights) else { return Ok(()) };
         repixel_upscale_candle::pth_to_safetensors(&pth, &out).map_err(|e| install(format!("{}: {e}", file.filename)))?;
         Ok(())
     }
@@ -867,6 +1121,7 @@ impl Inference {
     /// Installs the text model from its checkpoint: converted into the models folder (without executing it), checked
     /// by loading it on the graphics card, and registered for its own tool.
     fn install_text(&self, file: &Path, models: &Path) -> Result<Installed, InferenceError> {
+        let _guard = self.installing(UpscaleModel::Text)?;
         let install = |e: String| InferenceError::Install(e);
         if !repixel_upscale_burn::graphics_card_answers() {
             return Err(install("the text model needs a graphics card, and none answered".to_owned()));
@@ -886,6 +1141,7 @@ impl Inference {
     /// Installs the faster photo model from its checkpoint: converted into the models folder (without executing it),
     /// checked by loading it on the graphics card, and registered for its own tool.
     fn install_photo_fast(&self, file: &Path, models: &Path) -> Result<Installed, InferenceError> {
+        let _guard = self.installing(UpscaleModel::PhotoFast)?;
         let install = |e: String| InferenceError::Install(e);
         if !repixel_upscale_burn::graphics_card_answers() {
             return Err(install("the photo model needs a graphics card, and none answered".to_owned()));
@@ -898,18 +1154,22 @@ impl Inference {
         repixel_upscale_candle::face_pth_to_safetensors(file, &weights).map_err(|e| install(e.to_string()))?;
         repixel_upscale_burn::LoadedBurn::load_as(&weights, repixel_upscale_burn::Kind::Rrdb).map_err(|e| install(e.to_string()))?;
         let feature = feature::photo_fast_feature().map_err(install)?;
-        let desk_client = AiClient::new(self.app.clone(), SharedStore::new(&self.store), Arc::new(EnvStore::new()));
-        let desk = ToolDesk::new(desk_client, SharedStore::new(&self.store), None);
-        let enabled = desk.enable_native_with(&feature, repixel_upscale_burn::ENGINE, &weights).map_err(|e| install(e.to_string()))?;
+        let enabled = self.register(&self.photo_fast, &feature, repixel_upscale_burn::ENGINE, &weights).map_err(install)?;
         Ok(Installed { which: UpscaleModel::PhotoFast, model: repixel_upscale_burn::RRDB_LABEL.to_owned(), weights, bound: enabled.bound })
     }
 
     /// Installs a DAT safetensors file as the photo model: checked by loading it on the graphics card, copied into
     /// the shared models folder and registered for its own tool.
     fn install_photo(&self, file: &Path, models: &Path) -> Result<Installed, InferenceError> {
+        let _guard = self.installing(UpscaleModel::Photo)?;
         let install = |e: String| InferenceError::Install(e);
         if !repixel_upscale_burn::graphics_card_answers() {
             return Err(install("the photo model needs a graphics card, and none answered".to_owned()));
+        }
+        let max_pixels = PhotoLayout::from_weights(file).map_or(0, PhotoLayout::max_pixels);
+        let tiling = Tiling { context: repixel_upscale_burn::PHOTO_OVERLAP, max_pixels, blends: true };
+        if tiling.usable_edge().is_none() {
+            return Err(install("Photo needs valid DAT weights and enough memory for one tile.".to_owned()));
         }
         repixel_upscale_burn::LoadedBurn::load_as(file, repixel_upscale_burn::Kind::Dat).map_err(|e| install(e.to_string()))?;
         self.refuse_second_copy(Downloadable::Upscaler(UpscaleModel::Photo), models)?;
@@ -922,20 +1182,25 @@ impl Inference {
             std::fs::rename(&partial, &weights).map_err(|e| install(format!("the model could not be put in place: {}", e.kind())))?;
         }
         let feature = feature::photo_feature().map_err(install)?;
-        let desk_client = AiClient::new(self.app.clone(), SharedStore::new(&self.store), Arc::new(EnvStore::new()));
-        let desk = ToolDesk::new(desk_client, SharedStore::new(&self.store), None);
-        let enabled = desk.enable_native_with(&feature, repixel_upscale_burn::ENGINE, &weights).map_err(|e| install(e.to_string()))?;
+        let enabled = self.register(&self.photo, &feature, repixel_upscale_burn::ENGINE, &weights).map_err(install)?;
         Ok(Installed { which: UpscaleModel::Photo, model: repixel_upscale_burn::PHOTO_LABEL.to_owned(), weights, bound: enabled.bound })
     }
 
     /// Installs a RealPLKSR safetensors file as the web-photo model: checked by loading it on the graphics card,
     /// copied into the shared models folder (beside the General model) and registered for its own tool.
     fn install_web_photo(&self, file: &Path, models: &Path) -> Result<Installed, InferenceError> {
+        let _guard = self.installing(UpscaleModel::WebPhoto)?;
         let install = |e: String| InferenceError::Install(e);
         if !repixel_upscale_burn::graphics_card_answers() {
             return Err(install("the web-photo model needs a graphics card, and none answered".to_owned()));
         }
-        repixel_upscale_burn::LoadedBurn::load_as(file, repixel_upscale_burn::Kind::RealPlksr).map_err(|e| install(e.to_string()))?;
+        let scale = repixel_upscale_burn::LoadedBurn::load_as(file, repixel_upscale_burn::Kind::RealPlksr).map_err(|e| install(e.to_string()))?.scale();
+        if scale != self.native_scale(UpscaleModel::WebPhoto) {
+            return Err(install(format!("Web Photo needs a 4× model. This file contains a {scale}× model.")));
+        }
+        if Tiling::web_photo(repixel_upscale_burn::plksr_max_pixels(Some(file))).usable_edge().is_none() {
+            return Err(install("Web Photo cannot fit a tile with enough overlap on this graphics card.".to_owned()));
+        }
         self.refuse_second_copy(Downloadable::Upscaler(UpscaleModel::WebPhoto), models)?;
         let folder = models.join(WEIGHTS_FOLDER);
         std::fs::create_dir_all(&folder).map_err(|e| install(format!("the models folder could not be made: {}", e.kind())))?;
@@ -946,9 +1211,8 @@ impl Inference {
             std::fs::rename(&partial, &weights).map_err(|e| install(format!("the model could not be put in place: {}", e.kind())))?;
         }
         let feature = web_photo_feature().map_err(install)?;
-        let desk_client = AiClient::new(self.app.clone(), SharedStore::new(&self.store), Arc::new(EnvStore::new()));
-        let desk = ToolDesk::new(desk_client, SharedStore::new(&self.store), None);
-        let enabled = desk.enable_native_with(&feature, repixel_upscale_burn::ENGINE, &weights).map_err(|e| install(e.to_string()))?;
+        let enabled = self.register(&self.web_photo, &feature, repixel_upscale_burn::ENGINE, &weights).map_err(install)?;
+        self.tile_limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&UpscaleModel::WebPhoto);
         Ok(Installed { which: UpscaleModel::WebPhoto, model: repixel_upscale_burn::WEB_PHOTO_LABEL.to_owned(), weights, bound: enabled.bound })
     }
 
@@ -974,10 +1238,32 @@ impl Inference {
         denoise: Option<f32>,
         creativity: Option<u32>,
     ) -> Result<TileJob, InferenceError> {
+        self.submit_tile(model, rgb, (w, h), denoise, creativity, None)
+    }
+
+    fn submit_tile(
+        &self,
+        model: UpscaleModel,
+        rgb: Vec<u8>,
+        (w, h): (u32, u32),
+        denoise: Option<f32>,
+        creativity: Option<u32>,
+        expected: Option<(&ModelRun<'_>, FileStamp)>,
+    ) -> Result<TileJob, InferenceError> {
         if let Some(reason) = refused_here(model, &self.default_models) {
             return Err(InferenceError::Run(reason));
         }
-        if u64::from(w) * u64::from(h) > self.tiling(model).max_pixels {
+        let limit = self.model_limit(model);
+        if model == UpscaleModel::General && denoise.is_some_and(|v| v < 1.0) && !matches!(limit, ModelLimit::Srvgg { denoise: true, .. }) {
+            return Err(InferenceError::Run(
+                "General’s denoise weights are missing, damaged or incompatible. Reinstall them or set denoise to 100%.".to_owned(),
+            ));
+        }
+        let fits = match limit {
+            ModelLimit::Photo(layout) => layout.fits(w, h),
+            _ => u64::from(w) * u64::from(h) <= limit.pixels(),
+        };
+        if !fits {
             return Err(InferenceError::Run("the tile is larger than the model takes".to_owned()));
         }
         let role = self.role(model);
@@ -990,7 +1276,11 @@ impl Inference {
         if let Some(level) = creativity.filter(|_| model.is_fine_detail()) {
             request = request.with_param(repixel_upscale_diffusion::CREATIVITY_PARAM, serde_json::json!(level));
         }
-        let plan = self.client.plan(role, request).map_err(|e| InferenceError::Run(e.to_string()))?;
+        let plan = |request| self.client.plan(role, request).map_err(|e| InferenceError::Run(e.to_string()));
+        let plan = match expected {
+            Some((run, store)) => run.checked_plan(store, || plan(request.clone()))?,
+            None => plan(request)?,
+        };
         // A local model sends nothing anywhere; the default ledger is enough for it (a remote route would need the
         // person's agreement, which this adapter never assumes).
         let job = self.client.start(&plan, &ConsentLedger::default()).map_err(|e| InferenceError::Run(e.to_string()))?;
@@ -1000,7 +1290,7 @@ impl Inference {
 
 /// The version of Fine detail for this computer: the light one where its memory is enough for that one only.
 pub fn recommended_fine_detail() -> FineDetailVersion {
-    room::recommended(&room::Computer::by_memory())
+    room::recommended_here()
 }
 
 /// Why `model` cannot run on this computer whatever is installed: Fine detail where this computer does not meet its
@@ -1022,6 +1312,70 @@ fn model_name(label: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_write_during_planning_discards_the_first_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let inference = Inference::with_store(dir.path().join("connections.json")).unwrap();
+        let model = UpscaleModel::General;
+        let role = inference.role(model);
+        let feature = upscale_feature().unwrap();
+        let register = |name: &str| {
+            let file = dir.path().join(name);
+            if !file.exists() {
+                std::fs::write(&file, b"planning only").unwrap();
+            }
+            inference.register(role, &feature, "candle", &file).unwrap();
+        };
+        register("original.safetensors");
+        let run = inference.begin_run(model).unwrap();
+        let plan = || {
+            let payload = Payload::inline("image/png", tile::encode_rgb(vec![0; 12], 2, 2).unwrap()).unwrap();
+            let request = Request::new(role.capability.clone()).with_input(InputRole::Source, payload);
+            Ok(inference.client.plan(role, request).unwrap())
+        };
+        let mut attempts = 0;
+        run.checked_plan(run.checked_store().unwrap(), || {
+            attempts += 1;
+            if attempts == 1 {
+                register("alternate.safetensors");
+                let stale = plan();
+                register("original.safetensors");
+                stale
+            } else {
+                plan()
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+
+        let shared = SharedStore::new(&inference.store);
+        let rename = || shared.update(|store| store.connections[0].label.push('!')).unwrap();
+        let mut first = true;
+        let fresh = run
+            .checked_plan(run.checked_store().unwrap(), || {
+                let candidate = plan();
+                if first {
+                    rename();
+                    first = false;
+                }
+                candidate
+            })
+            .unwrap();
+        assert_eq!(fresh.connection_label(), shared.load().unwrap().connections[0].label);
+
+        let unstable = run.checked_plan(run.checked_store().unwrap(), || {
+            rename();
+            plan()
+        });
+        assert!(matches!(unstable, Err(InferenceError::Run(reason)) if reason.contains("kept changing")));
+
+        let changed = run.checked_plan(run.checked_store().unwrap(), || {
+            register("alternate.safetensors");
+            plan()
+        });
+        assert!(matches!(changed, Err(InferenceError::Run(reason)) if reason.contains("model changed")));
+    }
 
     #[test]
     fn the_role_asks_for_the_well_known_upscale_capability() {
@@ -1069,6 +1423,113 @@ mod tests {
                 assert_eq!(*first, tool.id, "{first} and {} would both be logged as {}", tool.id, route.model);
             }
         }
+    }
+
+    #[test]
+    fn custom_transformer_names_allow_both_published_sizes() {
+        for version in FineDetailVersion::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let model = version.model();
+            let files = feature::fine_detail_files(version);
+            let published = download::files(Downloadable::Upscaler(model)).unwrap();
+            let (transformer, companions) = published.split_first().unwrap();
+            let original = transformer.size_bytes;
+            for file in companions {
+                std::fs::File::create(dir.path().join(&file.filename)).unwrap().set_len(file.size_bytes).unwrap();
+            }
+            let packed = feature::fine_detail_q8_file(version).size_bytes;
+            let custom = match version {
+                FineDetailVersion::Full => "diffusion_pytorch_model.safetensors",
+                FineDetailVersion::Light => "kandinsky-imagesr-2.0-flash-custom.safetensors",
+            };
+            let accepts = |name: &str, size| {
+                let path = dir.path().join(name);
+                std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+                let valid = Weights::read(model, &path).is_some();
+                std::fs::remove_file(path).unwrap();
+                valid
+            };
+            for size in [original, packed] {
+                assert!(accepts(custom, size));
+                assert!(!accepts(custom, size - 1));
+                assert!(!accepts(custom, size + 1));
+            }
+            assert!(!accepts(files.transformer_file(), packed));
+            assert!(!accepts(files.quantized_file(), original));
+        }
+    }
+
+    #[test]
+    fn fine_detail_only_offers_complete_installations() {
+        use FineDetailVersion::{Full, Light};
+        let dir = tempfile::tempdir().unwrap();
+        let inference = Inference::with_store(dir.path().join("connections.json")).unwrap();
+        let decoder = dir.path().join(repixel_upscale_diffusion::VAE_FILE);
+        let config = |v| dir.path().join(feature::fine_detail_files(v).config_file());
+        let transformer = |v| dir.path().join(feature::fine_detail_files(v).quantized_file());
+        let config_size = |v| match v {
+            Full => feature::FINE_DETAIL_CONFIG_BYTES,
+            Light => feature::FINE_DETAIL_LIGHT_CONFIG_BYTES,
+        };
+        // Sparse stand-ins exercise file checks without loading model data.
+        let resize = |file: &Path, bytes| std::fs::File::create(file).unwrap().set_len(bytes).unwrap();
+        let ready = |v: FineDetailVersion| matches!(inference.status(v.model()), UpscaleStatus::Ready { .. });
+        let supported = |v: FineDetailVersion| refused_here(v.model(), &inference.default_models).is_none();
+        for v in [Full, Light] {
+            let transformer = transformer(v);
+            resize(&transformer, feature::fine_detail_q8_file(v).size_bytes);
+            resize(&config(v), config_size(v));
+            let feature = fine_detail_feature(v).unwrap();
+            inference.register(inference.role(v.model()), &feature, repixel_upscale_diffusion::ENGINE, &transformer).unwrap();
+        }
+
+        assert!(!ready(Full) && !ready(Light));
+        resize(&decoder, feature::FINE_DETAIL_VAE_BYTES);
+        for v in [Full, Light] {
+            assert_eq!(ready(v), supported(v));
+            std::fs::remove_file(config(v)).unwrap();
+            assert!(!ready(v));
+            if v == Full {
+                assert_eq!(inference.fine_detail_version(), Light);
+            }
+            resize(&config(v), config_size(v));
+            assert_eq!(ready(v), supported(v));
+        }
+        for (file, owner) in
+            [(config(Full), Some(Full)), (transformer(Full), Some(Full)), (config(Light), Some(Light)), (transformer(Light), Some(Light)), (decoder, None)]
+        {
+            let check = |unavailable: bool| {
+                for v in [Full, Light] {
+                    let blocked = unavailable && owner.is_none_or(|version| version == v);
+                    assert_eq!(ready(v), !blocked && supported(v));
+                    assert_eq!(inference.begin_run(v.model()).is_err(), blocked);
+                }
+                if unavailable && owner == Some(Full) {
+                    assert_eq!(inference.fine_detail_version(), Light);
+                }
+            };
+            let size = file.metadata().unwrap().len();
+            let run = inference.begin_run(owner.unwrap_or(Full).model()).unwrap();
+            for invalid in [0, size - 1, size + 1] {
+                resize(&file, invalid);
+                check(true);
+                assert!(run.check().is_err());
+            }
+            drop(run);
+            resize(&file, size);
+            check(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let permissions = file.metadata().unwrap().permissions();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+                // Privileged users can still read a file with no permission bits.
+                check(std::fs::File::open(&file).is_err());
+                std::fs::set_permissions(file, permissions).unwrap();
+                check(false);
+            }
+        }
+        assert_eq!(inference.fine_detail_version(), recommended_fine_detail());
     }
 
     /// The shared client takes only some kinds of weight file, so a model whose file it refuses would fail once

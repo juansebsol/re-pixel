@@ -7,8 +7,7 @@ use crate::net::Net;
 use crate::plksr::RealPlksr;
 use crate::rrdb::Rrdb;
 use crate::{ENGINE, MODEL_ID, MODEL_LABEL};
-use burn::prelude::*;
-use burn::tensor::TensorData;
+use burn::prelude::Device;
 use craft::image_codecs::{self as codecs, ChannelLayout, EncodeOptions, Format, Image, PngCompression};
 use craft_ai_core::{AiError, CapabilityId, CapabilitySpec, ErrorKind, InputRole, ModelId, ModelInfo, Output, Payload, Request};
 use craft_ai_engine::{LoadedModel, ModelRunner, RunContext};
@@ -16,11 +15,10 @@ use craft_ai_features::GpuVendor;
 use cubecl_environment::stream::StreamId;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 /// The largest upscaler weights file the runner loads.
-const MAX_WEIGHTS_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_WEIGHTS_BYTES: u64 = 256 << 20;
 /// The largest face-restorer weights file: GFPGAN v1.4 is about 350 MB.
 const MAX_FACE_WEIGHTS_BYTES: u64 = 512 << 20;
 /// The largest input the runner takes in one request, in pixels: a tile, not a whole photo (RePixel tiles).
@@ -36,11 +34,28 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
 /// lost, that it cannot. Windows resets a card that does not let other work in within about two seconds, and what a
 /// program had open on it then fails until the program is started again. Waiting for the card reports that alone, not a
 /// calculation that went wrong.
-fn card_failed(device: &Device, doing: &str) -> AiError {
+fn card_failed(device: &Device, doing: &str, has_cpu: bool) -> AiError {
     if matches!(guarded(|| device.sync()), Some(Ok(()))) {
-        AiError::new(ErrorKind::Provider, format!("The graphics card stopped while {doing}. Try again, or use the processor."))
+        let advice = if has_cpu { "Try again, or use the processor." } else { "Close other apps using the graphics card and try again." };
+        AiError::new(ErrorKind::Provider, format!("The graphics card stopped while {doing}. {advice}"))
     } else {
         card_lost()
+    }
+}
+
+fn no_card(kind: Kind) -> AiError {
+    if kind == Kind::Srvgg {
+        AiError::unsupported("No graphics card answered, so this route cannot run here. Use the processor route.")
+    } else {
+        AiError::unsupported("This model needs a graphics card. Check the graphics driver and restart RePixel.")
+    }
+}
+
+#[test]
+fn only_general_and_art_offer_the_processor() {
+    assert!(no_card(Kind::Srvgg).to_string().contains("processor"));
+    for kind in [Kind::RealPlksr, Kind::Rrdb, Kind::Dat, Kind::Gfpgan] {
+        assert!(!no_card(kind).to_string().contains("processor"));
     }
 }
 
@@ -51,14 +66,6 @@ fn card_lost() -> AiError {
         "The graphics card stopped answering, and RePixel cannot use it again until it is restarted. Close RePixel and open it again.",
     )
 }
-
-/// The stream the card check runs on, whichever thread asks. By default cubecl gives each thread a stream of its own,
-/// with memory pools it keeps after the thread ends, so work on the card runs on a stream that outlives threads: this
-/// one for the check, and each loaded model's own ([`Lease`]).
-static PROBE_STREAM: LazyLock<StreamId> = LazyLock::new(StreamId::allocate);
-
-/// Whether a graphics card has answered since the program started ([`graphics_card_answers`]).
-static ANSWERED: AtomicBool = AtomicBool::new(false);
 
 /// The streams of models that have been dropped. A stream keeps its memory pool after its model is gone, so the next
 /// model to load takes one of these before a new one is made: there are never more streams than models loaded at once.
@@ -85,21 +92,7 @@ impl Drop for Lease {
     }
 }
 
-/// Whether a graphics card answers one small calculation now. A computer without a usable card panics on the first
-/// operation rather than at start-up, so one is tried, guarded.
-pub fn graphics_card_answers() -> bool {
-    let answers = PROBE_STREAM
-        .executes(|| {
-            guarded(|| {
-                let device = Device::default();
-                let probe = Tensor::<1>::from_data(TensorData::new(vec![1.0f32, 2.0], [2]), &device);
-                probe.sum().into_data().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()) == Some(3.0)
-            })
-        })
-        .unwrap_or(false);
-    ANSWERED.fetch_or(answers, Ordering::Relaxed);
-    answers
-}
+pub use repixel_gpu::graphics_card_answers;
 
 /// The network a weights file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,9 +238,11 @@ impl ModelRunner for PlksrBurnRunner {
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        // The weights, plus the largest tile's activations: about 6 tensors of 128 features × 4 bytes alive at once.
+        // About six feature tensors are alive at once.
         let file = std::fs::metadata(weights).ok()?.len();
-        Some(file + crate::WEB_PHOTO_MAX_PIXELS * 128 * 4 * 6)
+        let stride = crate::plksr::activation_bytes(weights, None)?;
+        let pixels = crate::pixels_for_buffer(crate::WEB_PHOTO_MAX_PIXELS, stride, repixel_gpu::linux_buffer_bytes());
+        file.checked_add(pixels.checked_mul(stride)?.checked_mul(6)?)
     }
 }
 
@@ -276,10 +271,9 @@ impl ModelRunner for RrdbBurnRunner {
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        // The weights, plus the largest tile's activations at 4×: three tensors of 64 features for 16 output pixels per
-        // input pixel, 4 bytes each.
+        // Three 4× feature tensors can be live together.
         let file = std::fs::metadata(weights).ok()?.len();
-        Some(file + crate::RRDB_MAX_PIXELS * 64 * 16 * 4 * 3)
+        Some(file + crate::rrdb_max_pixels() * crate::RRDB_BYTES_PER_PIXEL * 3)
     }
 }
 
@@ -308,10 +302,8 @@ impl ModelRunner for DatBurnRunner {
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        // The weights, plus the largest tile's window attention (two copies of 256 × 256 weights per head and window,
-        // 3 heads) and a few token tensors of twice the features.
         let file = std::fs::metadata(weights).ok()?.len();
-        Some(file + crate::PHOTO_MAX_PIXELS * 256 * 3 * 4 * 2 + crate::PHOTO_MAX_PIXELS * 360 * 4 * 4)
+        file.checked_add(crate::PhotoLayout::from_weights(weights)?.working_bytes()?)
     }
 }
 
@@ -334,9 +326,11 @@ impl ModelRunner for SrvggBurnRunner {
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        // The weights, plus the activations of one 1024-pixel-square tile: 64 features × 4 bytes, twice.
+        // The weights, plus the activations of two feature tensors for the largest tile.
         let file = std::fs::metadata(weights).ok()?.len();
-        Some(file + MAX_INPUT_PIXELS * 64 * 4 * 2)
+        let stride = crate::net::activation_bytes(weights, None)?;
+        let pixels = crate::pixels_for_buffer(MAX_INPUT_PIXELS, stride, repixel_gpu::linux_buffer_bytes());
+        file.checked_add(pixels.checked_mul(stride)?.checked_mul(2)?)
     }
 }
 
@@ -367,34 +361,32 @@ pub struct LoadedBurn {
 /// What a denoise strength is blended from, and the strength the loaded network has.
 struct Denoise {
     strong: Vec<u8>,
-    weak: Vec<u8>,
+    weak: Option<Vec<u8>>,
     strength: f32,
 }
 
-/// Denoise strengths closer than this run as one (the network is rebuilt only when the strength moves further).
-const DENOISE_STEP: f32 = 0.01;
-
 /// Builds the `kind` network from a weights file's `bytes` on `device`.
 fn network(kind: Kind, bytes: &[u8], device: &Device) -> Result<Network, AiError> {
+    let failed = || card_failed(device, "loading the model", kind == Kind::Srvgg);
     Ok(match kind {
         Kind::Srvgg => guarded(|| Net::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed(device, "loading the model"))?
+            .ok_or_else(failed)?
             .map(Network::Srvgg)
             .map_err(|e| AiError::unsupported(format!("This is not Real-ESRGAN General v3: {e}")))?,
         Kind::RealPlksr => guarded(|| RealPlksr::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed(device, "loading the model"))?
+            .ok_or_else(failed)?
             .map(|net| Network::RealPlksr(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not a RealPLKSR model: {e}")))?,
         Kind::Dat => guarded(|| Dat::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed(device, "loading the model"))?
+            .ok_or_else(failed)?
             .map(|net| Network::Dat(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not a DAT model: {e}")))?,
         Kind::Rrdb => guarded(|| Rrdb::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed(device, "loading the model"))?
+            .ok_or_else(failed)?
             .map(|net| Network::Rrdb(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not Real-ESRGAN x4plus: {e}")))?,
         Kind::Gfpgan => guarded(|| Gfpgan::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed(device, "loading the model"))?
+            .ok_or_else(failed)?
             .map(|net| Network::Gfpgan(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not GFPGAN v1.4: {e}")))?,
     })
@@ -417,35 +409,46 @@ impl LoadedBurn {
         let bytes = std::fs::read(weights).map_err(|_| AiError::unsupported("The model file is not readable."))?;
         if !graphics_card_answers() {
             // One that answered before has been lost since.
-            let none = || AiError::unsupported("No graphics card answered, so this route cannot run here. Use the processor route.");
-            return Err(if ANSWERED.load(Ordering::Relaxed) { card_lost() } else { none() });
+            return Err(if repixel_gpu::previously_answered() { card_lost() } else { no_card(kind) });
         }
-        let device = Device::default();
+        let device = repixel_gpu::device();
         // Only the General model's file has the weak-denoise sibling the denoise strength blends with.
         let sibling = weights.with_file_name(crate::WEAK_DENOISE_WEIGHTS);
         let general = weights.file_name().is_some_and(|n| n == crate::GENERAL_WEIGHTS);
-        let denoise =
-            (kind == Kind::Srvgg && general).then(|| std::fs::read(&sibling).ok()).flatten().map(|weak| Denoise { strong: bytes.clone(), weak, strength: 1.0 });
+        let denoise = (kind == Kind::Srvgg && general && sibling.is_file()).then(|| {
+            let weak = sibling.metadata().ok().filter(|m| m.len() <= MAX_WEIGHTS_BYTES).and_then(|_| std::fs::read(sibling).ok());
+            Denoise { strong: bytes.clone(), weak, strength: 1.0 }
+        });
         let stream = Lease::take();
         let net = stream.executes(|| network(kind, &bytes, &device))?;
         Ok(LoadedBurn { net, device, denoise, stream })
     }
 
-    /// Rebuilds the General model at denoise `strength` (0 to 1) when it has its weak-denoise sibling and the strength
-    /// moved; any other model is left as it is.
+    /// Reduced strength needs both sets of weights.
     fn set_denoise(&mut self, strength: f32) -> Result<(), AiError> {
-        let Some(denoise) = self.denoise.as_mut() else { return Ok(()) };
+        let Some(denoise) = self.denoise.as_mut() else {
+            return if strength < 1.0 { Err(AiError::unsupported("Reduced denoise needs the General model's denoise weights.")) } else { Ok(()) };
+        };
         let strength = strength.clamp(0.0, 1.0);
-        if (denoise.strength - strength).abs() < DENOISE_STEP {
+        if denoise.strength == strength {
             return Ok(());
         }
-        let blended = blend_weights(&denoise.strong, &denoise.weak, strength)
-            .ok_or_else(|| AiError::unsupported("The weak-denoise weights are not the General model's network."))?;
+        let blended;
+        let weights = if strength == 1.0 {
+            &denoise.strong
+        } else {
+            blended = denoise
+                .weak
+                .as_ref()
+                .and_then(|weak| blend_weights(&denoise.strong, weak, strength))
+                .ok_or_else(|| AiError::unsupported("The weak-denoise weights are not the General model's network."))?;
+            &blended
+        };
         let device = &self.device;
         let net = self
             .stream
-            .executes(|| guarded(|| Net::from_safetensors(&blended, device)))
-            .ok_or_else(|| card_failed(device, "loading the model"))?
+            .executes(|| guarded(|| Net::from_safetensors(weights, device)))
+            .ok_or_else(|| card_failed(device, "loading the model", true))?
             .map_err(|e| AiError::unsupported(format!("The blended weights are not Real-ESRGAN General v3: {e}")))?;
         self.net = Network::Srvgg(net);
         denoise.strength = strength;
@@ -454,6 +457,17 @@ impl LoadedBurn {
 
     /// Upscales one RGB8 picture (`w × h × 3` bytes) by the model's scale.
     pub fn upscale_rgb(&self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, AiError> {
+        let pixels = u64::from(w) * u64::from(h);
+        let fits = match &self.net {
+            Network::Rrdb(_) => pixels <= crate::rrdb_max_pixels(),
+            Network::RealPlksr(net) => pixels <= crate::pixels_for_buffer(crate::WEB_PHOTO_MAX_PIXELS, net.bytes_per_pixel, repixel_gpu::linux_buffer_bytes()),
+            Network::Srvgg(net) => pixels <= crate::pixels_for_buffer(MAX_INPUT_PIXELS, net.bytes_per_pixel, repixel_gpu::linux_buffer_bytes()),
+            Network::Dat(net) => net.layout.fits(w, h),
+            Network::Gfpgan(_) => pixels <= MAX_INPUT_PIXELS,
+        };
+        if !fits {
+            return Err(AiError::invalid("The picture is larger than one tile; send it in tiles."));
+        }
         let (wu, hu) = (w as usize, h as usize);
         if rgb.len() != wu * hu * 3 || w == 0 || h == 0 {
             return Err(AiError::invalid("The picture's size and its pixels do not match."));
@@ -471,7 +485,7 @@ impl LoadedBurn {
                 })
             })
             .flatten()
-            .ok_or_else(|| card_failed(device, "upscaling"))
+            .ok_or_else(|| card_failed(device, "upscaling", matches!(self.net, Network::Srvgg(_))))
     }
 
     /// The network's scale (1 for the face restorer).

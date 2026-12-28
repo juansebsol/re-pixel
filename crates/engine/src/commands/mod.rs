@@ -186,7 +186,7 @@ pub enum Command {
     #[serde(rename = "models.install")]
     ModelsInstall { path: PathBuf },
     /// Downloads a model from its publisher and installs it, in the background. The face model's terms must be
-    /// accepted (`accept_terms`); `models.terms` shows every model's. On a Windows PC whose graphics card's memory
+    /// accepted (`accept_terms`); `models.terms` shows every model's. On a Windows or Linux PC whose dedicated graphics memory
     /// cannot be read, the fine-detail model is refused unless the person says the card has enough and accepts the
     /// risk (`accept_unread_card`, only where `models.terms` reports `unread_card: "may_accept"`); it is remembered
     /// for that card.
@@ -208,6 +208,9 @@ pub enum Command {
         #[serde(default)]
         accept_terms: bool,
     },
+    /// Frees space occupied by interrupted manual imports in the model's folder.
+    #[serde(rename = "models.recover_imports")]
+    ModelsRecoverImports { model: DownloadModel },
     /// Reports what downloading a model fetches and on what terms.
     #[serde(rename = "models.terms")]
     ModelsTerms { model: DownloadModel },
@@ -252,16 +255,13 @@ pub enum DownloadModel {
     Text,
     /// The compression-repair model (1xDeJPG RealPLKSR).
     Compression,
-    /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB; a
-    /// Mac with 16 GB, or a Windows PC with 16 GB and a graphics card with 4 GB of its own).
+    /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB).
     Dust,
     /// The face restorer (GFPGAN v1.4) with its face finder (YuNet).
     Faces,
-    /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB, or a
-    /// Windows PC with 16 GB and a graphics card with 4 GB of its own).
+    /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept).
     FineDetail,
-    /// The fine-detail model's light version (Kandinsky ImageSR 2.0 Flash, MIT; about 4.2 GB fetched, 2.2 GB kept; a Mac with
-    /// 16 GB, or a Windows PC with 8 GB and a graphics card with 4 GB of its own).
+    /// The fine-detail model's light version (Kandinsky ImageSR 2.0 Flash, MIT; about 4.2 GB fetched, 2.2 GB kept).
     FineDetailLight,
 }
 
@@ -300,6 +300,11 @@ impl DownloadModel {
             DownloadModel::FineDetail => "Kandinsky ImageSR 2.0",
             DownloadModel::FineDetailLight => "Kandinsky ImageSR 2.0 Flash",
         }
+    }
+
+    /// Published download size without probing this computer's hardware.
+    pub fn download_bytes(self) -> Option<u64> {
+        repixel_inference::download_terms(self.what()).ok().map(|download| download.bytes)
     }
 
     /// What the inference layer downloads for it.
@@ -442,7 +447,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         id: "enhance.set_model",
-        summary: "Choose the model: general (small, fast, for slightly soft photos), photo, web_photo (recompressed web photos), art, text, or fine_detail (draws new detail; slow, a Mac with 16 GB, or a Windows PC with a 4 GB graphics card and 16 GB, or 8 GB for its light version)",
+        summary: "Choose the model: general (small, fast, for slightly soft photos), photo, web_photo (recompressed web photos), art, text, or fine_detail or fine_detail_light (draw new detail, both require a GPU)",
         kind: CommandKind::Change,
         args: Some(r#"{"model": "general" | "photo" | "web_photo" | "art" | "text" | "fine_detail"}"#),
         needs_selection: false,
@@ -586,6 +591,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         needs_selection: false,
     },
     CommandInfo {
+        id: "models.recover_imports",
+        summary: "Remove abandoned temporary copies from the model's folder before checking disk space",
+        kind: CommandKind::Change,
+        args: Some(r#"{"model": "fine_detail"}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
         id: "models.terms",
         summary: "Report what downloading a model fetches (files, sizes, sites) and on what terms",
         kind: CommandKind::Query,
@@ -682,6 +694,7 @@ impl Command {
             Command::ModelsInstall { .. } => "models.install",
             Command::ModelsDownload { .. } => "models.download",
             Command::ModelsInstallFiles { .. } => "models.install_files",
+            Command::ModelsRecoverImports { .. } => "models.recover_imports",
             Command::ModelsTerms { .. } => "models.terms",
             Command::ModelsSetPhotoVersion { .. } => "models.set_photo_version",
             Command::ModelsSetFineDetailVersion { .. } => "models.set_fine_detail_version",
@@ -866,6 +879,13 @@ pub struct Needs {
     pub setup_seconds: Option<f32>,
 }
 
+impl Needs {
+    /// The same reported memory figure the installer uses when explaining a refusal.
+    pub fn reported_memory_gib(&self) -> Option<f64> {
+        self.memory_here.map(repixel_inference::reported_gib)
+    }
+}
+
 /// A PC whose graphics card's memory cannot be read, so nothing shows it has the fine-detail model's 4 GB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1019,6 +1039,7 @@ mod tests {
             Command::ModelsInstall { path: PathBuf::from("/models/m.pth") },
             Command::ModelsDownload { model: DownloadModel::Faces, accept_terms: true, accept_unread_card: false },
             Command::ModelsInstallFiles { model: DownloadModel::General, paths: vec![PathBuf::from("/downloads/m.pth")], accept_terms: false },
+            Command::ModelsRecoverImports { model: DownloadModel::FineDetail },
             Command::ModelsTerms { model: DownloadModel::Faces },
             Command::ModelsSetPhotoVersion { version: PhotoVersion::Faster },
             Command::ModelsSetFineDetailVersion { version: FineDetailVersion::Light },

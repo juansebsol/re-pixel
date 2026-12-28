@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+repixel-gpu = { workspace = true }
 # The Burn the shared Burn engine (craft-ai-engine-burn) pins. Autotune picks each convolution's kernel by measuring
 # it, and fusion joins the element-wise passes; together with native Metal shaders on macOS they take this network
 # from 17 to 2 µs per pixel on an Apple M4 (docs/hardware-support.md). `persistence` (autotune results on disk) is
@@ -26,6 +27,7 @@ craft-ai-core = { workspace = true }
 craft-ai-engine = { workspace = true }
 craft-ai-features = { workspace = true }
 safetensors = "0.6"
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -11,6 +11,7 @@ workspace crate missing from the table in `xtask/src/layers.rs` fails the check.
 
 | Layer | Crate | Holds | Status |
 |---|---|---|---|
+| L0 | `repixel-gpu` | Selects one Burn device for standard and diffusion models, including opt-in Apple Vulkan on ARM64 Linux | built |
 | L0 | `repixel-core` | Ids, validated `Dimensions`, `ScaleRequest`/`ScalePlan` (native AI scale vs. conventional resampling), comparison modes, export settings, job states | built |
 | L1 | `repixel-image-io` | Import/export over craft-image-codecs, craft-cms and craft-atomic: bounded reads, header probes, upright decode, sRGB display buffers, thumbnails, never-overwrite exports | built |
 | L1 | `repixel-tiling` | Overlapped tile plans, extraction and exact reassembly at a model's scale; blended tiles (a linear fade, or, for a model that takes one tile size, quarter-overlapping windows with a Hann blend kept at full weight on the picture's border and edge padding for small pictures); model-independent, for upstream extraction | built |

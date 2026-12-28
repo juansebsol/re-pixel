@@ -1,5 +1,9 @@
 //! The runner on the Craft AI engine contract: `ModelRunner` describes and loads, `LoadedModel` runs one tile.
 
+mod memory;
+pub(crate) use memory::ease_pressure;
+use memory::{MemoryMode, gpu_work};
+
 use crate::config::{self, Config, DEFAULT_CREATIVITY, LATENT_CHANNELS, MAX_CREATIVITY};
 use crate::resize::bicubic;
 use crate::transformer::Transformer;
@@ -9,7 +13,7 @@ use crate::version::Version;
 use crate::weights::{Dtype, Weights, WeightsError};
 use crate::{CREATIVITY_PARAM, ENGINE, Fault, LoadError, SCALING, VAE_FILE};
 use burn::prelude::Device as BurnDevice;
-use burn::tensor::{FloatDType, Tensor as BurnTensor, TensorData};
+use burn::tensor::{FloatDType, Tensor as BurnTensor};
 use craft::image_codecs::{self as codecs, ChannelLayout, EncodeOptions, Format, Image, PngCompression};
 use craft_ai_core::{AiError, CapabilityId, CapabilitySpec, ErrorKind, InputRole, ModelId, ModelInfo, Output, Payload, Request};
 use craft_ai_engine::{LoadedModel, ModelRunner, RunContext};
@@ -17,8 +21,7 @@ use craft_ai_features::GpuVendor;
 use cubecl_environment::stream::StreamId;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 /// The largest transformer file the runner opens (the published one is 7.9 GB).
 const MAX_TRANSFORMER_BYTES: u64 = 12 << 30;
@@ -31,7 +34,7 @@ const WORKING_BYTES_PER_PIXEL: u64 = 4096;
 /// weights: about 2.25 GB for a 1024-px tile. Burn on an M4 held 2.0–2.5 GB at the peak, the VAE's weights included.
 const STRIP_WORKING_BYTES_PER_PIXEL: u64 = 2304;
 /// Working memory per output pixel during the transformer's step on Burn, beyond its weights: the activations in f32
-/// and one attention head's scores at a time (about 0.5 GB for a 1024-px tile).
+/// and the attention scores for the active heads.
 const STEP_BYTES_PER_PIXEL: u64 = 512;
 
 /// Runs `work`, turning a panic inside Burn, Candle or the GPU layer into `None`. `AssertUnwindSafe` holds because a
@@ -54,11 +57,9 @@ pub(crate) fn read<const D: usize>(x: BurnTensor<D>, what: &str) -> Result<Vec<f
 /// Runs a tile's `work` on `device`, turning its failure, or a panic inside Burn, Candle or the GPU layer, into an
 /// error a person can read. `doing` says what it was ("encoding the tile").
 pub(crate) fn on_card<T>(device: &BurnDevice, doing: &str, work: impl FnOnce() -> Result<T, Fault>) -> Result<T, AiError> {
-    match guarded(work) {
-        Some(Ok(done)) => Ok(done),
-        Some(Err(Fault::Cancelled)) => Err(AiError::cancelled()),
-        Some(Err(Fault::Failed(why))) if !lost(device) => Err(AiError::new(ErrorKind::Provider, format!("The graphics card could not finish the tile: {why}"))),
-        _ => Err(card_failed(device, doing)),
+    match gpu_work(device, doing, work)? {
+        Err(Fault::Failed(_)) if lost(device) => Err(card_lost()),
+        result => result.map_err(Into::into),
     }
 }
 
@@ -85,16 +86,8 @@ fn card_lost() -> AiError {
 
 /// Said when a model is loaded and no card answers: this computer has none, or it has been lost since it answered.
 pub(crate) fn no_card() -> AiError {
-    if ANSWERED.load(Ordering::Relaxed) { card_lost() } else { AiError::unsupported("No graphics card answered, so this model cannot run here.") }
+    if repixel_gpu::previously_answered() { card_lost() } else { AiError::unsupported("No graphics card answered, so this model cannot run here.") }
 }
-
-/// The stream the card check runs on, whichever thread asks. By default cubecl gives each thread a stream of its own,
-/// with memory pools it keeps after the thread ends, so Burn's work here runs on a stream that outlives threads: this
-/// one for the check, and each loaded model's own ([`Lease`]), as repixel-upscale-burn does.
-static PROBE_STREAM: LazyLock<StreamId> = LazyLock::new(StreamId::allocate);
-
-/// Whether a graphics card has answered since the program started ([`graphics_card_answers`]).
-static ANSWERED: AtomicBool = AtomicBool::new(false);
 
 /// The streams of models that have been dropped. A stream keeps its memory pool after its model is gone, so the next
 /// model to load takes one of these before a new one is made: there are never more streams than models loaded at once.
@@ -121,75 +114,92 @@ impl Drop for Lease {
     }
 }
 
-/// Whether Burn's graphics card answers one small calculation now. A computer without a usable card panics on the
-/// first operation rather than at start-up, so one is tried, guarded.
-pub fn graphics_card_answers() -> bool {
-    let answers = PROBE_STREAM
-        .executes(|| {
-            guarded(|| {
-                let device = BurnDevice::default();
-                let probe = BurnTensor::<1>::from_data(TensorData::new(vec![1.0f32, 2.0], [2]), &device);
-                probe.sum().into_data().try_into_vec::<f32>().ok().and_then(|v| v.first().copied()) == Some(3.0)
-            })
-        })
-        .unwrap_or(false);
-    ANSWERED.fetch_or(answers, Ordering::Relaxed);
-    answers
+pub(crate) use repixel_gpu::device;
+pub use repixel_gpu::{GraphicsCard, apple_vulkan, graphics_card, graphics_card_answers, linux_adapter};
+
+/// Storage available to one GPU buffer and the precision used by the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuBuffer {
+    pub bytes: u64,
+    pub half: bool,
 }
 
-/// The graphics card this model's Burn work runs on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphicsCard {
-    /// The card as it names itself ("NVIDIA GeForce RTX 3070").
-    pub name: String,
-    /// Its PCI vendor and device ids, where its graphics route reports them.
-    pub pci: Option<(u32, u32)>,
-}
-
-/// The graphics card Burn's work runs on here, or `None` where no card answers (no card, or only a software one).
-/// Opens the card, as [`graphics_card_answers`] does.
-pub fn graphics_card() -> Option<GraphicsCard> {
-    PROBE_STREAM
-        .executes(|| {
-            guarded(|| {
-                let identity = BurnDevice::default().identity()?;
-                let vendor = identity.physical.as_ref()?.vendor.map(|v| v.id());
-                // cubecl names a wgpu card's measurements by its PCI ids; the vendor must agree with the one it reports.
-                let pci = pci_ids(&identity.fingerprint).filter(|(v, _)| vendor == Some(*v));
-                Some(GraphicsCard { name: identity.name, pci })
-            })
-        })
-        .flatten()
-}
-
-/// The PCI vendor and device ids in cubecl's fingerprint of a wgpu card, `spirv_{vendor}_{device}` in decimal.
-fn pci_ids(fingerprint: &str) -> Option<(u32, u32)> {
-    let mut ids = fingerprint.strip_prefix("spirv_")?.split('_').map(str::parse::<u32>);
-    match (ids.next(), ids.next(), ids.next()) {
-        (Some(Ok(vendor)), Some(Ok(device)), None) => Some((vendor, device)),
-        _ => None,
+impl GpuBuffer {
+    pub fn fits_decoder(self, side: u32) -> bool {
+        decoder_pixels(self.bytes, self.half) >= u64::from(side).pow(2)
     }
 }
 
-/// What loading `transformer` (with its siblings) will hold of the graphics card while it works on a tile.
+/// The driver limit on the GPU selected for diffusion.
+pub fn linux_buffer() -> Option<GpuBuffer> {
+    repixel_gpu::linux_buffer_bytes().map(|bytes| GpuBuffer { bytes, half: half_precision() })
+}
+
+// Even in strips the decoder stores a full layer with 256 channels.
+fn decoder_pixels(limit: u64, half: bool) -> u64 {
+    limit / (256 * if half { 2 } else { 4 })
+}
+
+pub(crate) fn vae_layers(side: usize, taking_turns: bool) -> Layers {
+    if taking_turns || apple_vulkan() {
+        return Layers::InStrips;
+    }
+    repixel_gpu::linux_buffer_bytes().map_or(Layers::Whole, |limit| layers_for_buffer(limit, side))
+}
+
+fn layers_for_buffer(limit: u64, side: usize) -> Layers {
+    // Whole-layer normalization expands even a half-precision decoder to f32.
+    if decoder_pixels(limit, false) < (side as u64).saturating_pow(2) { Layers::InStrips } else { Layers::Whole }
+}
+
+#[test]
+fn decoder_storage_and_whole_layer_normalization_have_different_limits() {
+    let pixels = 1024 * 1024;
+    assert_eq!(layers_for_buffer(512 << 20, 1024), Layers::InStrips);
+    assert_eq!(layers_for_buffer((1 << 30) - 1, 1024), Layers::InStrips);
+    assert_eq!(layers_for_buffer(1 << 30, 1024), Layers::Whole);
+    assert_eq!(layers_for_buffer(768 << 20, 768), Layers::Whole);
+    for (half, limit) in [(true, 512 << 20), (false, 1 << 30)] {
+        assert!(decoder_pixels(limit - 1, half) < pixels);
+        assert_eq!(decoder_pixels(limit, half), pixels);
+        assert!(decoder_pixels(limit + 1, half) >= pixels);
+    }
+}
+
+/// Integrated adapters share the system's memory budget.
+pub fn linux_shared_gpu() -> bool {
+    linux_adapter().is_some_and(|a| a.device_type == burn::tensor::wgpu::wgpu::DeviceType::IntegratedGpu)
+}
+
+/// Estimated GPU memory for one tile, including model weights.
 ///
 /// Staying on the card ([`Turns::Off`]): the 8-bit transformer, the VAE in two precisions and a tile's working memory,
 /// all at once. Taking turns ([`Turns::On`]): the VAE, and then either the VAE's working memory, its large layers made
 /// in strips, or one of the transformer's blocks with its step's working memory, never both. Between tiles such a card
 /// holds only the VAE, while the transformer waits in the processor's memory.
-fn memory_for(transformer: &Path, turns: Turns) -> Option<u64> {
-    let t = std::fs::metadata(transformer).ok()?.len();
-    let v = std::fs::metadata(transformer.with_file_name(VAE_FILE)).ok()?.len();
-    let config = Config::read(&transformer.with_file_name(Version::of(transformer).config_file())).ok()?;
+fn memory_for(t: u64, v: u64, config: &Config, packed: bool, turns: Turns) -> u64 {
     let (tile, blocks) = (config.tile() as u64, config.num_visual_blocks.max(1) as u64);
-    // Q8_0 keeps 34 bytes per 32 values, against 64 in BF16 (RePixel's file is 8-bit already); the VAE's BF16 file
-    // becomes an f32 encoder and an f16 decoder.
-    let held = if Weights::open(transformer).ok()?.holds(Dtype::U8) { t } else { t / 64 * 34 };
-    let (vae, working) = (v * 3, tile * tile * WORKING_BYTES_PER_PIXEL);
-    Some(match turns {
-        Turns::Off => held + vae + working,
-        Turns::On => vae + (tile * tile * STRIP_WORKING_BYTES_PER_PIXEL).max(held / blocks + tile * tile * STEP_BYTES_PER_PIXEL),
-    })
+    let half = half_precision();
+    let held = scaled_bytes(t, if packed { 34 } else { 64 }, 32, half);
+    let (vae, pixels) = decoder_budget(v, tile * tile, half);
+    match turns {
+        Turns::Off => held + vae + pixels * WORKING_BYTES_PER_PIXEL,
+        Turns::On => vae + (pixels * STRIP_WORKING_BYTES_PER_PIXEL).max(held / blocks + tile * tile * STEP_BYTES_PER_PIXEL),
+    }
+}
+
+pub(crate) fn half_precision() -> bool {
+    guarded(|| device().supports_dtype(FloatDType::F16)).unwrap_or(false)
+}
+
+// The scale after each block occupies two bytes in the file and two or four on the GPU.
+pub(crate) fn scaled_bytes(bytes: u64, file_block: u64, values: u64, half: bool) -> u64 {
+    bytes.div_ceil(file_block) * (values + if half { 2 } else { 4 })
+}
+
+// Keep the existing f16 estimate and budget for twice the decoder workspace when it runs in f32.
+pub(crate) fn decoder_budget(file: u64, pixels: u64, half: bool) -> (u64, u64) {
+    if half { (file * 3, pixels) } else { (file * 4, pixels * 2) }
 }
 
 /// The engine that runs the transformer. The VAE runs on Burn either way.
@@ -223,8 +233,7 @@ impl TransformerEngine {
 /// about 2.5 GB of Burn's memory at the peak (measured through Burn on an M4): a card with 4 GB of its own is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turns {
-    /// The transformer stays on the card with the VAE. Where the card shares the system's memory (a Mac), waiting in
-    /// the processor's memory would save nothing.
+    /// The transformer stays on the GPU alongside the VAE.
     Off,
     /// The transformer's weights wait in the processor's memory and go to the card a block at a time during its step,
     /// so the VAE has the card to itself while it encodes and decodes, and the step holds one block's weights (about
@@ -233,7 +242,7 @@ pub enum Turns {
 }
 
 impl Turns {
-    /// Off on a Mac, on elsewhere: a graphics card there has memory of its own.
+    /// Linux defaults to strips because integrated GPUs can still limit individual allocations.
     pub fn for_this_computer() -> Turns {
         if cfg!(target_os = "macos") { Turns::Off } else { Turns::On }
     }
@@ -243,7 +252,7 @@ impl Turns {
 enum Network {
     Candle(Box<Transformer>),
     Burn(Box<BurnTransformer>),
-    /// On Burn, taking turns ([`Turns::On`]): in the processor's memory between steps.
+    /// Read one block at a time from RAM or the checked weights file.
     Waiting(Box<HostTransformer>),
 }
 
@@ -253,12 +262,14 @@ impl Network {
             Network::Candle(t) => t.velocity(latent, row, stop, progress),
             Network::Burn(t) => t.velocity(latent, row, stop, progress),
             Network::Waiting(host) => {
-                let device = BurnDevice::default();
+                let device = device();
                 let velocity = host.velocity_block_by_block(&device, latent, row, stop, progress);
                 // The last block off the card, and its pages given back, before the VAE decodes.
-                let _ = device.sync();
+                let synced = device.sync().map_err(|e| Fault::Failed(format!("{e:?}")));
                 device.memory_cleanup();
-                velocity
+                let result = velocity?;
+                synced?;
+                Ok(result)
             }
         }
     }
@@ -304,11 +315,15 @@ impl ModelRunner for DiffusionRunner {
         if Version::of(weights) != self.version {
             return Err(AiError::unsupported(format!("{} is not a file of {}.", file_name(weights), self.version.label())));
         }
-        Ok(Box::new(LoadedDiffusion::load(weights)?))
+        memory::load(weights)
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        memory_for(weights, Turns::for_this_computer())
+        let t = std::fs::metadata(weights).ok()?.len();
+        let v = std::fs::metadata(weights.with_file_name(VAE_FILE)).ok()?.len();
+        let config = Config::read(&weights.with_file_name(self.version.config_file())).ok()?;
+        let packed = Weights::open(weights).ok()?.holds(Dtype::U8);
+        Some(memory_for(t, v, &config, packed, MemoryMode::current().turns()))
     }
 }
 
@@ -337,6 +352,7 @@ impl From<LoadError> for AiError {
     fn from(e: LoadError) -> AiError {
         match e {
             LoadError::Weights(w) => not_this_model(&w),
+            LoadError::Card(why) if memory::allocation_failure(&why) => memory::out_of_memory(),
             LoadError::Card(why) => AiError::unsupported(format!("The graphics card could not take the model: {why}")),
         }
     }
@@ -356,10 +372,9 @@ impl LoadedDiffusion {
         Self::load_on(transformer, quantize, TransformerEngine::from_env())
     }
 
-    /// As [`LoadedDiffusion::load_with`], with the transformer on `engine`, taking turns with the VAE as
-    /// [`Turns::for_this_computer`] says.
+    /// As [`LoadedDiffusion::load_with`], using the selected engine and Fine detail memory mode.
     pub fn load_on(transformer: &Path, quantize: bool, engine: TransformerEngine) -> Result<Self, AiError> {
-        Self::load_taking_turns(transformer, quantize, engine, Turns::for_this_computer())
+        MemoryMode::current().load(|turns| Self::load_taking_turns(transformer, quantize, engine, turns))
     }
 
     /// As [`LoadedDiffusion::load_on`], with `turns` saying whether the transformer on Burn takes turns with the VAE
@@ -372,12 +387,22 @@ impl LoadedDiffusion {
         }
         let vae_path = transformer.with_file_name(VAE_FILE);
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).map_err(|_| AiError::unsupported(format!("{} is missing beside the model.", file_name(p))));
-        if size(transformer)? > MAX_TRANSFORMER_BYTES || size(&vae_path)? > MAX_VAE_BYTES {
+        let (t, v) = (size(transformer)?, size(&vae_path)?);
+        if t > MAX_TRANSFORMER_BYTES || v > MAX_VAE_BYTES {
             return Err(AiError::unsupported("The model files are far larger than this model's."));
         }
         // Every header is checked before anything reaches a graphics card.
         let mut transformer_weights = Weights::open(transformer).map_err(|e| not_this_model(&e))?;
         let mut vae_weights = Weights::open(&vae_path).map_err(|e| not_this_model(&e))?;
+        // Both resident loaders reserve the block list before reading its tensors.
+        let has_block = |i| transformer_weights.has(&format!("visual_transformer_blocks.{i}.self_attention.out_layer.weight"));
+        if !(0..config.num_visual_blocks).all(has_block) || has_block(config.num_visual_blocks) {
+            return Err(not_this_model(&WeightsError::Config("the block count does not match the weights".to_owned())));
+        }
+        let packed = transformer_weights.holds(Dtype::U8);
+        if packed && turns == Turns::On && engine == TransformerEngine::Burn {
+            crate::transformer_burn::check_blocks(&transformer_weights, &config)?;
+        }
         // Off the Mac the transformer runs on Burn: Candle reaches a graphics card here through Metal only.
         if engine == TransformerEngine::Candle && !cfg!(target_os = "macos") {
             return Err(AiError::unsupported("Candle reaches only a Mac's graphics card; elsewhere this model runs on Burn."));
@@ -390,31 +415,37 @@ impl LoadedDiffusion {
             return Err(no_card());
         }
         let stream = Lease::take();
-        let (network, vae, bf16) = stream.executes(|| -> Result<(Network, Vae, bool), AiError> {
-            let burn = BurnDevice::default();
+        let loaded = stream.executes(|| -> Result<(Network, Vae, bool), AiError> {
+            let burn = device();
             let bf16 = candle.is_some() || activations(&burn) == FloatDType::BF16;
             let network = match &candle {
                 Some(candle) => Network::Candle(Box::new(
                     guarded(|| Transformer::load(&mut transformer_weights, &config, candle, quantize))
                         .ok_or_else(|| card_failed(&burn, "loading the model"))??,
                 )),
-                None if turns == Turns::On => Network::Waiting(Box::new(HostTransformer::read(&mut transformer_weights, &config, quantize)?)),
-                None => Network::Burn(Box::new(
-                    guarded(|| BurnTransformer::load(&mut transformer_weights, &config, &burn, quantize))
-                        .ok_or_else(|| card_failed(&burn, "loading the model"))??,
-                )),
+                None if turns == Turns::On => {
+                    Network::Waiting(Box::new(HostTransformer::read(transformer_weights, &config, &burn, quantize, packed && linux_shared_gpu())?))
+                }
+                None => Network::Burn(Box::new(gpu_work(&burn, "loading the model", || {
+                    BurnTransformer::load(&mut transformer_weights, &config, &burn, quantize)
+                })??)),
             };
             let half = burn.supports_dtype(FloatDType::F16);
-            // Taking turns, the card has memory of its own, which may be as little as 4 GB, so the VAE makes its large
-            // layers in strips; a card that shares the computer's memory makes them whole, which is faster.
-            let layers = if matches!(network, Network::Waiting(_)) { Layers::InStrips } else { Layers::Whole };
-            let vae = guarded(|| Vae::load(&mut vae_weights, &burn, LATENT_CHANNELS, half, layers))
-                .ok_or_else(|| card_failed(&burn, "loading the model"))?
-                .map_err(|e| not_this_model(&e))?;
+            // Uploading one block at a time and decoding in strips both reduce peak GPU memory.
+            let layers = vae_layers(config.tile(), matches!(network, Network::Waiting(_)));
+            let vae = gpu_work(&burn, "loading the model", || {
+                let vae = Vae::load(&mut vae_weights, &burn, LATENT_CHANNELS, half, layers)?;
+                burn.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
+                Ok::<_, LoadError>(vae)
+            })??;
             Ok((network, vae, bf16))
-        })?;
+        });
+        if loaded.as_ref().is_err_and(memory::exhausted) {
+            memory::reclaim(&stream);
+        }
+        let (network, vae, bf16) = loaded?;
         let turns = if matches!(network, Network::Waiting(_)) { Turns::On } else { Turns::Off };
-        let held = memory_for(transformer, turns).unwrap_or(0);
+        let held = memory_for(t, v, &config, packed, turns);
         Ok(LoadedDiffusion { config, transformer: network, engine, vae, held, bf16, stream })
     }
 
@@ -454,7 +485,7 @@ impl LoadedDiffusion {
     fn upscale_on_its_stream(&self, rgb: &[u8], side: u32, creativity: u32, stop: &dyn Fn() -> bool, progress: &dyn Fn(u8)) -> Result<Vec<u8>, AiError> {
         let tile = self.config.tile();
         let s = side as usize;
-        if s == 0 || rgb.len() != s * s * 3 {
+        if s == 0 || s > tile || rgb.len() != s * s * 3 {
             return Err(AiError::invalid("The tile's size and its pixels do not match."));
         }
         let scale = tile.is_multiple_of(s).then(|| (tile / s) as u32).filter(|f| config::SCALES.contains(f)).ok_or_else(|| wrong_tile(tile))?;
@@ -467,7 +498,7 @@ impl LoadedDiffusion {
         let planes: Vec<Vec<f32>> = (0..3).map(|c| rgb.iter().skip(c).step_by(3).map(|v| f32::from(*v) / 255.0).collect()).collect();
         let enlarged: Vec<f32> = planes.iter().flat_map(|p| if scale == 1 { p.clone() } else { bicubic(p, s, s, tile, tile) }).collect();
         progress(2);
-        let device = BurnDevice::default();
+        let device = device();
         let latent = on_card(&device, "encoding the tile", || self.vae.encode(enlarged, tile, stop))?;
         let lq: Vec<f32> = latent.iter().map(|v| v * SCALING).collect();
         progress(15);
@@ -538,5 +569,16 @@ impl LoadedModel for LoadedDiffusion {
 
     fn memory_bytes(&self) -> Option<u64> {
         Some(self.held)
+    }
+}
+
+impl From<Fault> for AiError {
+    fn from(fault: Fault) -> AiError {
+        match fault {
+            Fault::Cancelled => AiError::cancelled(),
+            Fault::Load(error) => error.into(),
+            Fault::Failed(why) if memory::allocation_failure(&why) => memory::out_of_memory(),
+            Fault::Failed(why) => AiError::new(ErrorKind::Provider, format!("The graphics card could not finish the tile: {why}")),
+        }
     }
 }

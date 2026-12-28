@@ -5,6 +5,7 @@
 //! too small is refused outright.
 
 use repixel_core::{FineDetailVersion, UpscaleModel};
+use repixel_upscale_diffusion::GpuBuffer;
 use std::path::{Path, PathBuf};
 
 use crate::card::{self, Card};
@@ -24,8 +25,7 @@ pub const FINE_DETAIL_LIGHT_MIN_PC_MEMORY: u64 = 8 << 30;
 /// docs/progress/2026-12-11-fine-detail-4gb-card.md), which leaves Windows and the graphics runtime their share of
 /// 4 GB. It was 8 GB until then, when the whole transformer went to the card for its step.
 pub const FINE_DETAIL_MIN_CARD_MEMORY: u64 = 4 << 30;
-/// How much less than a model's least memory Windows may show of a PC's: a 16 GB PC shows a little less, since some is kept
-/// for the hardware, and no PC has 15 GB, nor 7.
+/// Windows and Linux can report less RAM than installed because hardware reserves part of it.
 const PC_MEMORY_KEPT: u64 = 1 << 30;
 /// What a card's driver must record for it to count as [`FINE_DETAIL_MIN_CARD_MEMORY`]: 4 GB cards record 4 GB; half
 /// a gigabyte under is left for a driver that leaves out what it keeps for itself, and the next smaller cards have 3 GB.
@@ -59,23 +59,31 @@ impl Large {
 
     /// The least memory the model needs of a computer of `system`.
     fn memory(self, system: System) -> u64 {
-        match (self, system) {
-            (Large::FineDetailLight, System::Windows | System::Other) => FINE_DETAIL_LIGHT_MIN_PC_MEMORY,
+        let installed = match (self, system) {
+            (Large::FineDetailLight, System::Windows | System::LinuxDedicated | System::Other) => FINE_DETAIL_LIGHT_MIN_PC_MEMORY,
             _ => FINE_DETAIL_MIN_MEMORY,
-        }
+        };
+        installed - if system == System::Mac { 0 } else { PC_MEMORY_KEPT }
     }
 
-    /// Whether `computer` is known to have less memory than the model needs, which nothing but another computer changes.
     fn is_short_of_memory(self, computer: &Computer) -> bool {
-        let kept = if computer.system == System::Mac { 0 } else { PC_MEMORY_KEPT };
-        computer.memory.is_some_and(|m| m < self.memory(computer.system) - kept)
+        computer.memory.is_some_and(|m| m < self.memory(computer.system))
     }
 }
 
-/// The version of Fine detail for `computer`: the light one where its memory is enough for that one only.
-pub(crate) fn recommended(computer: &Computer) -> FineDetailVersion {
-    let only_light = Large::FineDetail.is_short_of_memory(computer) && !Large::FineDetailLight.is_short_of_memory(computer);
-    if only_light { FineDetailVersion::Light } else { FineDetailVersion::Full }
+pub(crate) fn recommended_here() -> FineDetailVersion {
+    #[cfg(debug_assertions)]
+    if let Some(pc) = Computer::pretended() {
+        return recommended(pc.memory, || pc.system);
+    }
+    recommended(computer_memory(), System::here)
+}
+
+fn recommended(memory: Option<u64>, system: impl FnOnce() -> System) -> FineDetailVersion {
+    let Some(bytes) = memory else { return FineDetailVersion::Full };
+    let only_light = |s| (Large::FineDetailLight.memory(s)..Large::FineDetail.memory(s)).contains(&bytes);
+    // Linux opens the GPU to identify shared memory. Only probe when a dedicated GPU would change the choice.
+    if only_light(System::LinuxDedicated) && only_light(system()) { FineDetailVersion::Light } else { FineDetailVersion::Full }
 }
 
 /// Free disk kept beyond what an install writes, so the disk is never filled to the last byte.
@@ -88,57 +96,62 @@ pub(crate) enum System {
     Mac,
     /// A Windows PC: its graphics card has memory of its own, which the model needs as well as the PC's.
     Windows,
-    /// Anything else (Linux): not offered until it has been tested there (docs/design/windows-linux.md).
+    LinuxShared,
+    LinuxDedicated,
     Other,
 }
 
 impl System {
     /// The system RePixel was built for.
-    pub(crate) const HERE: System = if cfg!(target_os = "macos") {
-        System::Mac
-    } else if cfg!(windows) {
-        System::Windows
-    } else {
-        System::Other
-    };
+    pub(crate) fn here() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Mac
+        } else if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            if repixel_upscale_diffusion::linux_shared_gpu() { Self::LinuxShared } else { Self::LinuxDedicated }
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(crate) fn prefers_gpu(self, available: bool) -> bool {
+        available && matches!(self, Self::Mac | Self::LinuxShared)
+    }
+
+    pub(crate) fn dedicated(self) -> bool {
+        matches!(self, Self::Windows | Self::LinuxDedicated)
+    }
 }
 
 /// What a [`Large`] model is judged on: the system, its memory and, on a PC, its graphics card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Computer {
     pub system: System,
+    pub buffer: Option<GpuBuffer>,
     /// The computer's memory; `None` where it cannot be read.
     pub memory: Option<u64>,
-    /// On a PC, the graphics card the model would run on; `None` where none answers (and off Windows, unread).
+    /// On a PC, the graphics card the model would run on; `None` where none answers.
     pub card: Option<Card>,
     /// Whether the person accepted running the large models on that card at their own risk, its memory unread.
     pub card_accepted: bool,
 }
 
 impl Computer {
-    /// This computer, with what was accepted in the models folder `models` where known. On Windows its graphics card
+    /// This computer, with what was accepted in the models folder `models` where known. On PCs with dedicated memory the card
     /// is opened the first time, and read once.
     pub(crate) fn this_one(models: Option<&Path>) -> Self {
         #[cfg(debug_assertions)]
         if let Some(pretended) = Computer::pretended() {
             return pretended;
         }
-        let system = System::HERE;
-        let card = if system == System::Windows { card::this_card() } else { None };
+        let system = System::here();
+        let card = if system.dedicated() { card::this_card() } else { None };
         let card_accepted = match (&card, models) {
             (Some(Card { name, memory: None }), Some(models)) => card::accepted_card(models).as_deref() == Some(name.as_str()),
             _ => false,
         };
-        Computer { system, memory: computer_memory(), card, card_accepted }
-    }
-
-    /// This computer by its memory alone: enough for [`recommended`], and quick, since its graphics card is not opened.
-    pub(crate) fn by_memory() -> Self {
-        #[cfg(debug_assertions)]
-        if let Some(pretended) = Computer::pretended() {
-            return pretended;
-        }
-        Computer { system: System::HERE, memory: computer_memory(), card: None, card_accepted: false }
+        Computer { system, buffer: repixel_upscale_diffusion::linux_buffer(), memory: computer_memory(), card, card_accepted }
     }
 
     /// In debug builds only, to see the interface as on another computer: `REPIXEL_PRETEND_PC_MEMORY=8` is a Windows PC with
@@ -147,13 +160,13 @@ impl Computer {
     fn pretended() -> Option<Computer> {
         let gb: u64 = std::env::var("REPIXEL_PRETEND_PC_MEMORY").ok()?.trim().parse().ok()?;
         let card = Card { name: "A 4 GB graphics card".to_owned(), memory: Some(4 << 30) };
-        Some(Computer { system: System::Windows, memory: Some(gb.checked_mul(1 << 30)?), card: Some(card), card_accepted: false })
+        Some(Computer { system: System::Windows, buffer: None, memory: Some(gb.checked_mul(1 << 30)?), card: Some(card), card_accepted: false })
     }
 
     /// The name of this PC's graphics card when its memory could not be read.
     pub(crate) fn unread_card(&self) -> Option<&str> {
         match &self.card {
-            Some(Card { name, memory: None }) if self.system == System::Windows => Some(name),
+            Some(Card { name, memory: None }) if self.system.dedicated() => Some(name),
             _ => None,
         }
     }
@@ -186,7 +199,11 @@ impl Large {
             && let Some(memory) = computer.memory.filter(|_| self.is_short_of_memory(computer))
         {
             let name = self.name();
-            return Err(format!("{name} needs a Mac with at least {} GB of memory; this one has {}.", self.memory(computer.system) >> 30, gb_memory(memory)));
+            return Err(format!(
+                "{name} needs a Mac with at least {} GB of memory; this one has {:.2} GiB.",
+                self.memory(computer.system) >> 30,
+                reported_gib(memory)
+            ));
         }
         let needed = writes.saturating_add(DISK_MARGIN);
         if let Some(free) = free.filter(|f| *f < needed) {
@@ -195,17 +212,32 @@ impl Large {
         Ok(())
     }
 
-    /// Whether the model is offered on `computer` at all: on any Mac; on a Windows PC whose graphics card has at least
-    /// [`FINE_DETAIL_MIN_CARD_MEMORY`] of its own (or whose card's memory could not be read, once the person accepted it
-    /// at their own risk) and whose memory is at least what the model needs; nowhere else. Installing and running
-    /// both ask, so a tool found in the shared store (one carried over from another computer, say) does not run where it
-    /// is not offered either.
+    /// Check both downloads and models copied from another computer.
     pub(crate) fn offered(self, computer: &Computer) -> Result<(), String> {
         let name = self.name();
+        let side = match self {
+            Self::FineDetail | Self::FineDetailLight => crate::FINE_DETAIL_TILE,
+            Self::Dust => repixel_upscale_diffusion::KLEIN_TILE,
+        };
+        // Klein widens only 512 tokens at once. The decoder sets the larger limit for both models.
+        if computer.buffer.is_some_and(|buffer| !buffer.fits_decoder(side)) {
+            return Err(format!("{name} needs a larger GPU storage buffer than the current driver allows for a {side} × {side} tile."));
+        }
         match computer.system {
             System::Mac => Ok(()),
-            System::Other => Err(format!("{name} runs on a Mac and on Windows PCs for now. On Linux it comes once it has been tested there.")),
-            System::Windows => {
+            System::LinuxShared => {
+                let minimum = self.memory(computer.system);
+                if let Some(memory) = computer.memory.filter(|_| self.is_short_of_memory(computer)) {
+                    return Err(format!(
+                        "{name} needs at least {} GiB of reported system memory. This computer has {:.2} GiB.",
+                        minimum >> 30,
+                        reported_gib(memory)
+                    ));
+                }
+                Ok(())
+            }
+            System::Other => Err(format!("{name} is unavailable on this operating system.")),
+            System::Windows | System::LinuxDedicated => {
                 // What is known to fall short first: no acceptance lifts it.
                 let mut short = Vec::new();
                 match &computer.card {
@@ -214,11 +246,11 @@ impl Large {
                     Some(_) => {}
                 }
                 if let Some(m) = computer.memory.filter(|_| self.is_short_of_memory(computer)) {
-                    short.push(format!("this PC has {} of memory", gb_memory(m)));
+                    short.push(format!("this PC has {:.2} GiB of memory", reported_gib(m)));
                 }
                 if !short.is_empty() {
                     return Err(format!(
-                        "{name} needs a graphics card with at least {} GB of its own memory and a PC with at least {} GB of memory; {}.",
+                        "{name} needs a graphics card with at least {} GB of its own memory and at least {} GiB of reported system memory ({}).",
                         FINE_DETAIL_MIN_CARD_MEMORY >> 30,
                         self.memory(computer.system) >> 30,
                         short.join(", and ")
@@ -238,7 +270,7 @@ impl Large {
 
     /// The model's [`Room`] on `computer` for an install that writes `writes` bytes.
     pub(crate) fn room(self, computer: &Computer, free: Option<u64>, writes: u64) -> Room {
-        let pc = computer.system == System::Windows;
+        let pc = computer.system.dedicated();
         let mut refusal = self.fits(computer, free, writes).err();
         let unread_card = match computer.unread_card() {
             None => None,
@@ -265,6 +297,22 @@ impl Large {
             refusal,
         }
     }
+}
+
+pub(crate) fn fine_detail_run_fits(card: &str, available: Option<u64>) -> Result<(), String> {
+    if let Some(free) = available.filter(|&b| b < CARD_MEMORY_SEEN) {
+        return Err(format!(
+            "Fine detail needs at least {} MiB of available graphics memory. {card} has {} MiB available. Close other programs using the graphics card and try again.",
+            CARD_MEMORY_SEEN >> 20,
+            free >> 20
+        ));
+    }
+    Ok(())
+}
+
+/// Reported RAM in GiB, rounded down so a shortfall stays visible.
+pub fn reported_gib(bytes: u64) -> f64 {
+    ((u128::from(bytes) * 100) >> 30) as f64 / 100.0
 }
 
 /// Memory as it is sold: binary gigabytes, whole, to the nearest (Windows shows a 16 GB PC a little less).
@@ -314,12 +362,69 @@ mod tests {
     use super::*;
 
     fn mac(memory: Option<u64>) -> Computer {
-        Computer { system: System::Mac, memory, card: None, card_accepted: false }
+        Computer { system: System::Mac, buffer: None, memory, card: None, card_accepted: false }
     }
 
     fn pc(memory: Option<u64>, card: Option<(&str, Option<u64>)>) -> Computer {
         let card = card.map(|(name, memory)| Card { name: name.to_owned(), memory });
-        Computer { system: System::Windows, memory, card, card_accepted: false }
+        Computer { system: System::Windows, buffer: None, memory, card, card_accepted: false }
+    }
+
+    #[test]
+    fn general_and_art_prefer_a_working_shared_gpu() {
+        for system in [System::Mac, System::LinuxShared] {
+            assert!(system.prefers_gpu(true));
+            assert!(!system.prefers_gpu(false));
+        }
+        for system in [System::LinuxDedicated, System::Windows, System::Other] {
+            assert!(!system.prefers_gpu(true));
+        }
+    }
+
+    #[test]
+    fn klein_accepts_buffers_that_fit_its_decoder_with_batched_inference() {
+        let linux = Computer { system: System::LinuxShared, ..mac(Some(FINE_DETAIL_MIN_MEMORY)) };
+        for (half, minimum) in [(true, 288 << 20), (false, 576 << 20)] {
+            for bytes in [320 << 20, minimum - 1, minimum, minimum + 1] {
+                let computer = Computer { buffer: Some(GpuBuffer { bytes, half }), ..linux.clone() };
+                assert_eq!(Large::Dust.offered(&computer).is_ok(), bytes >= minimum);
+                assert_eq!(Large::Dust.room(&computer, Some(u64::MAX), 0).refusal.is_none(), bytes >= minimum);
+                assert!(Large::FineDetail.offered(&computer).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn integrated_linux_allows_fine_detail_with_reserved_memory_and_checks_disk() {
+        let linux = Computer { system: System::LinuxShared, buffer: None, memory: Some((15 << 30) + (256 << 20)), card: None, card_accepted: false };
+        let model = Large::FineDetail;
+        let room = model.room(&linux, Some(u64::MAX), 0);
+        assert!(room.refusal.is_none() && room.memory_here.is_some_and(|here| here >= room.memory));
+        assert!(model.offered(&linux).is_ok());
+        assert!(model.fits(&linux, Some(0), 0).is_err());
+        assert!(Large::Dust.offered(&linux).is_ok());
+        let small = Computer { buffer: Some(GpuBuffer { bytes: 64 << 20, half: true }), ..linux.clone() };
+        assert!(model.offered(&small).is_err() && Large::Dust.offered(&small).is_err());
+        let medium = Computer { buffer: Some(GpuBuffer { bytes: 576 << 20, half: false }), ..linux.clone() };
+        assert!(model.offered(&medium).is_err() && Large::Dust.offered(&medium).is_ok());
+        let missing = Computer { system: System::LinuxDedicated, ..linux.clone() };
+        for large in [Large::Dust, model] {
+            assert!(large.room(&missing, Some(u64::MAX), 0).refusal.is_some());
+            let dedicated = Computer { system: System::LinuxDedicated, ..pc(linux.memory, Some(("GPU", Some(4 << 30)))) };
+            assert!(large.offered(&dedicated).is_ok());
+            let unknown = Computer { system: System::LinuxDedicated, ..pc(linux.memory, Some(("GPU", None))) };
+            assert_eq!(large.room(&unknown, None, 0).unread_card, Some(UnreadCard::MayAccept));
+            let short = Computer { memory: Some(room.memory - (256 << 20)), ..unknown };
+            let blocked = large.room(&short, None, 0);
+            assert!(blocked.short_of_memory && blocked.refusal.is_some_and(|why| why.contains("14.75")) && blocked.unread_card.is_none());
+        }
+        for delta in [0, 1] {
+            assert!(model.offered(&Computer { memory: Some(room.memory + delta), ..linux.clone() }).is_ok());
+        }
+        let short = Computer { memory: Some(room.memory - 1), ..linux };
+        assert!(model.offered(&short).unwrap_err().contains("14.99"));
+        assert!(model.offered(&short).is_err());
+        assert!(model.room(&short, Some(u64::MAX), 0).refusal.is_some());
     }
 
     #[test]
@@ -327,13 +432,29 @@ mod tests {
         let enough = Some(FINE_DETAIL_MIN_MEMORY);
         assert!(Large::FineDetail.fits(&mac(enough), Some(20_000_000_000), 12_000_000_000).is_ok());
         assert!(Large::FineDetail.fits(&mac(Some(FINE_DETAIL_MIN_MEMORY / 2)), Some(u64::MAX), 0).is_err(), "an 8 GB Mac");
+        let short = mac(Some(FINE_DETAIL_MIN_MEMORY - 1));
+        assert!(Large::FineDetail.fits(&short, Some(u64::MAX), 0).unwrap_err().contains("15.99"));
         assert!(Large::FineDetail.fits(&mac(enough), Some(12_000_000_000), 12_000_000_000).is_err(), "no margin left");
         assert!(Large::FineDetail.fits(&mac(None), None, u64::MAX).is_ok(), "what cannot be read refuses nothing");
-        let linux = Computer { system: System::Other, memory: enough, card: None, card_accepted: false };
-        assert!(Large::FineDetail.room(&linux, Some(u64::MAX), 0).refusal.is_some(), "off the Mac and Windows, before any download");
+        let other = Computer { system: System::Other, buffer: None, memory: enough, card: None, card_accepted: false };
+        assert!(Large::FineDetail.room(&other, Some(u64::MAX), 0).refusal.is_some(), "unsupported system");
         let short = Large::FineDetail.room(&mac(enough), Some(12_000_000_000), 12_000_000_000);
         assert!(short.refusal.is_some() && short.disk > 12_000_000_000, "the room reports the refusal and the margin it needs");
         assert!(short.card_memory.is_none() && short.card_here.is_none(), "a Mac's card shares its memory");
+    }
+
+    #[test]
+    fn windows_reports_the_same_memory_threshold_it_enforces() {
+        for model in [Large::FineDetail, Large::FineDetailLight, Large::Dust] {
+            let minimum = model.memory(System::Windows);
+            for bytes in [minimum - 1, minimum, minimum + 1, minimum + (256 << 20)] {
+                let computer = pc(Some(bytes), Some(("GPU", Some(4 << 30))));
+                let room = model.room(&computer, Some(u64::MAX), 0);
+                assert_eq!(room.short_of_memory, bytes < room.memory);
+                assert_eq!(room.refusal.is_some(), bytes < minimum);
+                assert_eq!(model.offered(&computer).is_err(), room.short_of_memory);
+            }
+        }
     }
 
     #[test]
@@ -356,6 +477,33 @@ mod tests {
         assert!(Large::FineDetail.room(&pc(seen_16, card(3)), Some(u64::MAX), 0).unread_card.is_none(), "too small, read: refused outright");
     }
 
+    #[test]
+    fn only_probe_when_the_gpu_can_change_the_recommendation() {
+        use FineDetailVersion::{Full, Light};
+
+        let low = Large::FineDetailLight.memory(System::LinuxDedicated);
+        let high = Large::FineDetail.memory(System::LinuxDedicated);
+        for (memory, expected, should_probe) in [
+            (None, Full, false),
+            (Some(low - 1), Full, false),
+            (Some(low), Light, true),
+            (Some(low + 1), Light, true),
+            (Some(high - 1), Light, true),
+            (Some(high), Full, false),
+            (Some(high + 1), Full, false),
+        ] {
+            let mut probed = false;
+            let shared = recommended(memory, || {
+                probed = true;
+                System::LinuxShared
+            });
+            let dedicated = recommended(memory, || System::LinuxDedicated);
+            assert_eq!(shared, Full, "{memory:?}");
+            assert_eq!(dedicated, expected, "{memory:?}");
+            assert_eq!(probed, should_probe, "{memory:?}");
+        }
+    }
+
     /// An 8 GB PC runs the light version and not the full one, and is recommended it; with less neither runs, and what the
     /// graphics card needs is the same for both. A Mac needs as much memory for either.
     #[test]
@@ -363,10 +511,14 @@ mod tests {
         let card = Some(("Some GPU", Some(8 << 30)));
         let shows = |gb: u64| Some((gb << 30) - (300 << 20));
         let light = Large::FineDetailLight;
+        let linux = Computer { system: System::LinuxDedicated, ..pc(shows(8), card) };
+        assert!(light.offered(&linux).is_ok());
+        assert_eq!(recommended(linux.memory, || linux.system), FineDetailVersion::Light);
+        assert!(light.offered(&Computer { system: System::LinuxShared, card: None, ..linux }).is_err());
         assert!(light.offered(&pc(shows(8), card)).is_ok() && Large::FineDetail.offered(&pc(shows(8), card)).is_err());
-        assert_eq!(recommended(&pc(shows(8), card)), FineDetailVersion::Light);
-        assert_eq!(recommended(&pc(shows(16), card)), FineDetailVersion::Full);
-        assert_eq!(recommended(&pc(None, card)), FineDetailVersion::Full, "memory that cannot be read rules nothing out");
+        assert_eq!(recommended(shows(8), || System::Windows), FineDetailVersion::Light);
+        assert_eq!(recommended(shows(16), || System::Windows), FineDetailVersion::Full);
+        assert_eq!(recommended(None, || System::Windows), FineDetailVersion::Full, "memory that cannot be read rules nothing out");
         assert!(light.offered(&pc(shows(4), card)).is_err(), "too little for either");
         let small_card = light.room(&pc(shows(8), Some(("Some GPU", Some(2 << 30)))), None, 0);
         assert!(small_card.refusal.is_some() && !small_card.short_of_memory, "its card is what is too small");
@@ -396,5 +548,12 @@ mod tests {
     fn this_computers_figures_are_read() {
         assert!(computer_memory().is_some_and(|m| m > 1 << 30));
         assert!(free_disk(&std::env::temp_dir().join("a/folder/not/made/yet")).is_some());
+    }
+
+    #[test]
+    fn dedicated_memory_is_checked_again_before_a_run() {
+        assert!(fine_detail_run_fits("GPU", None).is_ok());
+        assert!(fine_detail_run_fits("GPU", Some(CARD_MEMORY_SEEN)).is_ok());
+        assert!(fine_detail_run_fits("GPU", Some(CARD_MEMORY_SEEN - 1)).is_err());
     }
 }

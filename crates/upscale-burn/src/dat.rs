@@ -309,6 +309,7 @@ struct Group {
 
 /// The network, on one device.
 pub(crate) struct Dat {
+    pub(crate) layout: PhotoLayout,
     first: Conv,
     before: Norm,
     groups: Vec<Group>,
@@ -365,6 +366,87 @@ fn regions(hp: usize, wp: usize, (wh, ww): (usize, usize), device: &Device) -> T
     Tensor::<2>::from_data(TensorData::new(out, [rows * cols, wh * ww]), device)
 }
 
+/// The largest output and padded attention buffers for this Photo network.
+#[derive(Clone, Copy)]
+pub struct PhotoLayout {
+    output_bytes: u64,
+    padded_bytes: u64,
+    dim: u64,
+}
+
+impl PhotoLayout {
+    fn new(dim: usize, feat: usize, heads: usize) -> Self {
+        let window = WINDOWS[0].0 * WINDOWS[0].1;
+        // The padded projection holds query, key and value together.
+        let projection = (dim as u64).saturating_mul(3);
+        let scores = (heads as u64).saturating_mul(window as u64);
+        Self { output_bytes: (feat as u64).saturating_mul((SCALE * SCALE * 4) as u64), padded_bytes: projection.max(scores).saturating_mul(4), dim: dim as u64 }
+    }
+
+    /// The published DAT-2 layout for estimates before installation.
+    pub fn published() -> Self {
+        Self::new(180, 64, 3)
+    }
+
+    /// Inspect only the header. Spatial blocks alternate with channel blocks in each group.
+    pub fn from_weights(path: &std::path::Path) -> Option<Self> {
+        let meta = crate::net::header(path)?;
+        let width = |name: &str| meta.info(name)?.shape.first().copied().filter(|&n| n > 0);
+        let dim = width("conv_first.weight")?;
+        let feat = width("conv_before_upsample.0.weight")?;
+        let mut heads = 0;
+        let mut group = 0;
+        while meta.info(&format!("layers.{group}.conv.weight")).is_some() {
+            let mut block = 0;
+            while meta.info(&format!("layers.{group}.blocks.{block}.norm1.weight")).is_some() {
+                if block % 2 == 0 {
+                    for branch in 0..WINDOWS.len() {
+                        let name = format!("layers.{group}.blocks.{block}.attn.attns.{branch}.pos.pos3.2.weight");
+                        heads = heads.max(width(&name)?);
+                    }
+                }
+                block += 1;
+            }
+            group += 1;
+        }
+        (heads > 0).then(|| Self::new(dim, feat, heads))
+    }
+
+    fn pixels_for_buffer(self, bytes: u64) -> u64 {
+        let edge = (bytes / self.padded_bytes).isqrt() / PAD_TO as u64 * PAD_TO as u64;
+        crate::PHOTO_MAX_PIXELS.min(bytes / self.output_bytes).min(edge.pow(2))
+    }
+
+    /// Largest square tile, including the space needed to pad its attention windows.
+    pub fn max_pixels(self) -> u64 {
+        repixel_gpu::linux_buffer_bytes().map_or(crate::PHOTO_MAX_PIXELS, |bytes| self.pixels_for_buffer(bytes))
+    }
+
+    fn padded_pixels(w: u32, h: u32) -> u64 {
+        u64::from(w).next_multiple_of(PAD_TO as u64).saturating_mul(u64::from(h).next_multiple_of(PAD_TO as u64))
+    }
+
+    fn fits_buffer(self, w: u32, h: u32, bytes: u64) -> bool {
+        u64::from(w) * u64::from(h) <= self.pixels_for_buffer(bytes) && Self::padded_pixels(w, h) <= bytes / self.padded_bytes
+    }
+
+    /// Narrow rectangles can need more padding than a square of the same area.
+    pub fn fits(self, w: u32, h: u32) -> bool {
+        match repixel_gpu::linux_buffer_bytes() {
+            Some(bytes) => self.fits_buffer(w, h, bytes),
+            None => u64::from(w) * u64::from(h) <= crate::PHOTO_MAX_PIXELS,
+        }
+    }
+
+    pub(crate) fn working_bytes(self) -> Option<u64> {
+        let pixels = self.max_pixels();
+        let side = pixels.isqrt() as u32;
+        let attention = Self::padded_pixels(side, side).checked_mul(self.padded_bytes)?.checked_mul(2)?;
+        let tokens = pixels.checked_mul(self.dim)?.checked_mul(2 * 4 * 4)?;
+        Some(attention.checked_add(tokens)?.max(pixels.checked_mul(self.output_bytes)?))
+    }
+}
+
 impl Dat {
     /// Whether the file's names are DAT's (the first block's first window branch is there).
     pub(crate) fn recognises(bytes: &[u8]) -> bool {
@@ -385,6 +467,7 @@ impl Dat {
         // Spatial blocks shift their windows every other time, counted across the whole network (from the published
         // graph): with three per group, the pattern flips from one group to the next.
         let mut spatial = 0usize;
+        let mut max_heads = 0;
         while st.tensor(&format!("layers.{}.conv.weight", groups.len())).is_ok() {
             let g = groups.len();
             let mut blocks = Vec::new();
@@ -399,6 +482,7 @@ impl Dat {
                         if !(dim / 2).is_multiple_of(heads) {
                             return Err(NetError::Missing(format!("{p}.attn.attns.{k} (heads that divide the channels)")));
                         }
+                        max_heads = max_heads.max(heads);
                         branches.push(Branch { window: (wh, ww), heads, bias });
                     }
                     let shifted = spatial % 2 == 1;
@@ -432,6 +516,7 @@ impl Dat {
             return Err(NetError::Missing("layers.0 (a residual group)".to_owned()));
         }
         Ok(Dat {
+            layout: PhotoLayout::new(dim, feat, max_heads),
             first: conv(&st, "conv_first", None, [dim, 3, 3, 1], device)?,
             before: Norm::read(&st, "before_RG.1", dim, device)?,
             groups,
@@ -574,4 +659,53 @@ impl Dat {
         let values = y.into_data().try_to_vec::<f32>().ok()?;
         Some(values.into_iter().map(|v| v as u8).collect())
     }
+}
+
+#[test]
+fn photo_limits_include_padding_at_window_boundaries() {
+    let layout = PhotoLayout::published();
+    // Equal pixel counts. The second rectangle doubles in size when padded.
+    assert!(layout.fits_buffer(32, 1024, 128 << 20));
+    assert!(!layout.fits_buffer(16, 2048, 128 << 20));
+    let bytes = 192 * 192 * (3 * 256 * 4);
+    for limit in [bytes - 1, bytes, bytes + 1, 128 << 20, 256 << 20] {
+        let side = layout.pixels_for_buffer(limit).isqrt() as u32;
+        let fits = |s| PhotoLayout::padded_pixels(s, s) * (3 * 256 * 4) <= limit && u64::from(s).pow(2) * (16 * 64 * 4) <= limit;
+        assert!(fits(side));
+        assert!(!fits(side + 1));
+    }
+}
+
+#[test]
+fn photo_limits_follow_the_imported_output_and_widest_attention_branch() {
+    use safetensors::tensor::TensorView;
+    let bytes = [0; 180 * 4];
+    let layout = |features: usize, heads: usize| {
+        let widths = [
+            ("conv_first.weight", 180),
+            ("conv_before_upsample.0.weight", features),
+            ("layers.0.conv.weight", 1),
+            ("layers.0.blocks.0.norm1.weight", 180),
+            ("layers.0.blocks.0.attn.attns.0.pos.pos3.2.weight", 3),
+            ("layers.0.blocks.0.attn.attns.1.pos.pos3.2.weight", heads),
+        ];
+        let tensors = widths.map(|(name, n)| (name, TensorView::new(Dtype::F32, vec![n], &bytes[..n * 4]).unwrap()));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        safetensors::serialize_to_file(tensors, None, file.path()).unwrap();
+        PhotoLayout::from_weights(file.path()).unwrap()
+    };
+    let limit = 128 << 20;
+    let published = layout(64, 3);
+    let wide = layout(128, 3);
+    assert!(published.fits_buffer(181, 181, limit));
+    for edge in [127, 128, 129] {
+        assert_eq!(wide.fits_buffer(edge, edge, limit), u64::from(edge).pow(2) * 16 * 128 * 4 <= limit);
+    }
+    let extra_heads = layout(64, 10);
+    for edge in [95, 96, 97] {
+        assert_eq!(extra_heads.fits_buffer(edge, edge, limit), PhotoLayout::padded_pixels(edge, edge) * 10 * 256 * 4 <= limit);
+    }
+    assert!(!extra_heads.fits_buffer(32, 416, limit));
+    let projection = PhotoLayout::new(360, 64, 3);
+    assert!(!projection.fits_buffer(161, 161, limit));
 }

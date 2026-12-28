@@ -155,12 +155,17 @@ impl Weights {
         names.into_iter().map(|(n, _)| n.clone()).collect()
     }
 
-    /// The tensor `name`, checked to have shape `want`: its type and its bytes, little-endian.
-    pub(crate) fn bytes(&mut self, name: &str, want: &[usize]) -> Result<(Dtype, Vec<u8>), WeightsError> {
+    pub(crate) fn checked_entry(&self, name: &str, want: &[usize]) -> Result<Entry, WeightsError> {
         let entry = self.entry(name)?;
         if entry.shape != want {
             return Err(WeightsError::Shape { name: name.to_owned(), got: entry.shape, want: want.to_vec() });
         }
+        Ok(entry)
+    }
+
+    /// The tensor `name`, checked to have shape `want`: its type and its bytes, little-endian.
+    pub(crate) fn bytes(&mut self, name: &str, want: &[usize]) -> Result<(Dtype, Vec<u8>), WeightsError> {
+        let entry = self.checked_entry(name, want)?;
         let unreadable = || WeightsError::Unreadable(self.name.clone());
         let mut bytes = vec![0u8; usize::try_from(entry.len).map_err(|_| unreadable())?];
         self.file.seek(SeekFrom::Start(self.base + entry.start)).map_err(|_| unreadable())?;

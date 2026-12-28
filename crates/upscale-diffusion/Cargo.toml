@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+repixel-gpu = { workspace = true }
 # The versions RePixel's other runners pin (docs/dependency-inventory.md).
 candle-core = { version = "=0.11.1", default-features = false }
 candle-nn = { version = "=0.11.1", default-features = false }

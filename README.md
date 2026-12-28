@@ -108,7 +108,7 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM (8 GB for Fine detail's light version) |
-| **Linux** (preview) | Available; not yet measured | Not yet available. Fine detail was verified in a community test on an AMD Radeon RX 7900 XT |
+| **Linux** (preview) | Available; not yet measured | [Shared and dedicated GPU requirements](docs/hardware-support.md). Apple Vulkan is opt-in |
 
 Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after. Its light
 version downloads 4.2 GB, needs about 7 GB free while it installs, and keeps 2.2 GB. The light version has not been tested on a

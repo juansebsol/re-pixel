@@ -18,6 +18,8 @@ pub enum NetError {
     Missing(String),
     #[error("{name} has shape {got:?}; this network needs {want:?}")]
     Shape { name: String, got: Vec<usize>, want: Vec<usize> },
+    #[error("{0} contains a non-finite value")]
+    NonFinite(String),
     #[error("{0} is not stored as 32-bit floats")]
     Dtype(String),
     #[error("the last layer's {0} output channels are not 3 colours times a square scale")]
@@ -29,6 +31,7 @@ pub(crate) struct Net {
     convs: Vec<(Tensor<4>, Tensor<1>)>,
     slopes: Vec<Tensor<4>>,
     pub(crate) scale: usize,
+    pub(crate) bytes_per_pixel: u64,
 }
 
 /// One tensor's floats and shape, checked to be 32-bit floats.
@@ -43,6 +46,65 @@ pub(crate) fn read(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<f32>, Vec<us
 
 pub(crate) fn expect(name: &str, got: &[usize], want: &[usize]) -> Result<(), NetError> {
     if got == want { Ok(()) } else { Err(NetError::Shape { name: name.to_owned(), got: got.to_vec(), want: want.to_vec() }) }
+}
+
+/// Read only the safetensors header before allocating GPU buffers.
+pub(crate) fn header(weights: &std::path::Path) -> Option<safetensors::tensor::Metadata> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(weights).ok()?;
+    let mut len = [0; 8];
+    file.read_exact(&mut len).ok()?;
+    let size = u64::from_le_bytes(len);
+    // Match the header limit in safetensors 0.6.
+    if size > 100_000_000 {
+        return None;
+    }
+    let remaining = file.metadata().ok()?.len().checked_sub(8 + size)?;
+    let mut header = vec![0; size as usize];
+    file.read_exact(&mut header).ok()?;
+    let metadata: safetensors::tensor::Metadata = serde_json::from_slice(&header).ok()?;
+    if metadata.data_len() as u64 != remaining {
+        return None;
+    }
+    Some(metadata)
+}
+
+fn stride(features: usize, output: usize) -> u64 {
+    (features.max(output) as u64).saturating_mul(4)
+}
+
+/// Follow the same convolution/PReLU pairs as the loader, ignoring unrelated tensors.
+pub(crate) fn activation_bytes(weights: &std::path::Path, required_scale: Option<usize>) -> Option<u64> {
+    let metadata = header(weights)?;
+    let features = *metadata.info("body.0.weight")?.shape.first()?;
+    if features == 0 {
+        return None;
+    }
+    let mut index = 0;
+    loop {
+        let weight = metadata.info(&format!("body.{index}.weight"))?;
+        let bias = metadata.info(&format!("body.{index}.bias"))?;
+        if weight.dtype != Dtype::F32 || bias.dtype != Dtype::F32 {
+            return None;
+        }
+        let weight = &weight.shape;
+        let out = *weight.first()?;
+        let input = if index == 0 { 3 } else { features };
+        if weight != &[out, input, 3, 3] || bias.shape != [out] {
+            return None;
+        }
+        if out == features
+            && let Some(slope) = metadata.info(&format!("body.{}.weight", index + 1)).filter(|t| t.shape == [features])
+        {
+            if slope.dtype != Dtype::F32 {
+                return None;
+            }
+            index += 2;
+        } else {
+            let scale = (1..=8).find(|s| 3 * s * s == out)?;
+            return (index > 0 && required_scale.is_none_or(|s| s == scale)).then(|| stride(features, out));
+        }
+    }
 }
 
 impl Net {
@@ -64,9 +126,17 @@ impl Net {
             let out = ws.first().copied().unwrap_or(0);
             expect(&w_name, &ws, &[out, if index == 0 { 3 } else { features }, 3, 3])?;
             expect(&b_name, &bs, &[out])?;
+            for (name, values) in [(w_name, &weight), (b_name, &bias)] {
+                if values.iter().any(|x| !x.is_finite()) {
+                    return Err(NetError::NonFinite(name));
+                }
+            }
             layers.push((weight, ws, bias, out));
             match read(&st, &format!("body.{}.weight", index + 1)) {
                 Ok((slope, s)) if s == [features] && out == features => {
+                    if slope.iter().any(|x| !x.is_finite()) {
+                        return Err(NetError::NonFinite(format!("body.{}.weight", index + 1)));
+                    }
                     slopes.push(slope);
                     index += 2;
                 }
@@ -86,7 +156,7 @@ impl Net {
             })
             .collect();
         let slopes = slopes.into_iter().map(|a| Tensor::<1>::from_data(TensorData::new(a, [features]), device).reshape([1, features, 1, 1])).collect();
-        Ok(Net { convs, slopes, scale })
+        Ok(Net { convs, slopes, scale, bytes_per_pixel: stride(features, last_out) })
     }
 
     /// `x`: `[1, 3, H, W]` RGB in 0..1. Returns `[1, 3, H·s, W·s]`, not clamped.
