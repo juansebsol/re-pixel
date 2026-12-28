@@ -14,6 +14,8 @@ use std::time::Instant;
 
 /// The largest weights file the runner loads.
 const MAX_WEIGHTS_BYTES: u64 = 256 << 20;
+/// Five live 256 MiB activations at the published width. Convolutions share this budget.
+const TILE_WORKING_BYTES: u64 = 5 * MAX_INPUT_PIXELS * 64 * 4;
 /// The largest input the runner takes in one request, in pixels: a tile, not a whole photo (RePixel tiles).
 pub const MAX_INPUT_PIXELS: u64 = 1024 * 1024;
 
@@ -56,10 +58,11 @@ impl ModelRunner for SrvggRunner {
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        // A copy of the weights per device, plus the activations of one 1024-pixel-square tile shared between
-        // them: 64 features × 4 bytes, twice.
-        let file = std::fs::metadata(weights).ok()?.len();
-        Some(file * devices().len() as u64 + MAX_INPUT_PIXELS * 64 * 4 * 2)
+        // Admission runs before loading. Reserve room for half weights expanded to f32 and a packed kernel.
+        let file = weights.metadata().ok()?.len().min(MAX_WEIGHTS_BYTES);
+        let companion = denoise_file(weights).and_then(|p| p.metadata().ok()).map_or(0, |m| m.len().min(MAX_WEIGHTS_BYTES));
+        let copies = devices().len() as u64;
+        Some((TILE_WORKING_BYTES + 4 * file) * copies + file + 2 * companion)
     }
 }
 
@@ -86,9 +89,49 @@ pub fn devices() -> Vec<Device> {
     }
 }
 
-/// Checks that `weights` is a safetensors file of this network, on the processor.
-pub fn check_weights(weights: &Path) -> Result<(), AiError> {
-    LoadedSrvgg::load(weights, Device::Cpu).map(drop)
+/// Tile limits for a validated compact network.
+#[derive(Clone, Copy, Debug)]
+pub struct SrvggLayout {
+    /// Input pixels needed around each tile.
+    pub context: u32,
+    /// Largest Candle tile, including context.
+    pub max_pixels: u64,
+    /// Native enlargement factor.
+    pub scale: u32,
+    parameters: u64,
+}
+
+impl SrvggLayout {
+    fn from_net(net: &Srvgg) -> Self {
+        let features = net.features as u64;
+        let output = 3 * (net.scale as u64).pow(2);
+        // Candle 0.11 packs 3×3 patches in parallel. Budget all patches, both input layouts and both outputs.
+        let convolution = 11 * features.max(3) + 2 * features.max(output);
+        // The activation and final shuffle can each keep several full tensors alive.
+        let floats = convolution.max(5 * features.max(output));
+        let max_pixels = MAX_INPUT_PIXELS.min(TILE_WORKING_BYTES / (4 * floats));
+        Self { context: net.radius() as u32, max_pixels, scale: net.scale as u32, parameters: net.parameters() as u64 }
+    }
+}
+
+fn denoise_file(weights: &Path) -> Option<std::path::PathBuf> {
+    (weights.file_name()? == crate::GENERAL_WEIGHTS).then(|| weights.with_file_name(crate::WEAK_DENOISE_WEIGHTS))
+}
+
+/// Validate the primary file on the processor before choosing a device.
+pub fn check_weights(weights: &Path) -> Result<SrvggLayout, AiError> {
+    let net =
+        Srvgg::from_tensors(&read_weights(weights)?, &Device::Cpu).map_err(|e| AiError::unsupported(format!("This is not Real-ESRGAN General v3: {e}")))?;
+    Ok(SrvggLayout::from_net(&net))
+}
+
+fn read_weights(weights: &Path) -> Result<HashMap<String, Tensor>, AiError> {
+    let len = std::fs::metadata(weights).map_err(|_| AiError::unsupported("The model file is not readable."))?.len();
+    if len > MAX_WEIGHTS_BYTES {
+        return Err(AiError::unsupported("The model file is far larger than Real-ESRGAN General v3."));
+    }
+    let bytes = std::fs::read(weights).map_err(|_| AiError::unsupported("The model file is not readable."))?;
+    candle_core::safetensors::load_buffer(&bytes, &Device::Cpu).map_err(|e| AiError::unsupported(format!("The model file is not a safetensors file: {e}")))
 }
 
 /// Where a model on `devices` runs, in a few words for a status bar: "Metal GPU + CPU".
@@ -133,8 +176,7 @@ impl Lane {
 /// The loaded network, on one or more devices.
 pub struct LoadedSrvgg {
     lanes: Vec<Lane>,
-    scale: u32,
-    radius: u32,
+    layout: SrvggLayout,
     /// For the General model with its weak-denoise sibling beside it: both sets of weights (on the processor), and the
     /// denoise strength the lanes were last built at (1: as published).
     denoise: Option<Denoise>,
@@ -143,12 +185,9 @@ pub struct LoadedSrvgg {
 /// What a denoise strength is blended from, and the strength the lanes have.
 struct Denoise {
     strong: HashMap<String, Tensor>,
-    weak: HashMap<String, Tensor>,
+    weak: Option<HashMap<String, Tensor>>,
     strength: f32,
 }
-
-/// Denoise strengths closer than this run as one (the lanes are rebuilt only when the strength moves further).
-const DENOISE_STEP: f32 = 0.01;
 
 /// `strong` and `weak` blended at `strength`, parameter by parameter (Deep Network Interpolation, Wang et al. 2019);
 /// `None` when they are not the same network.
@@ -161,6 +200,8 @@ fn blend(strong: &HashMap<String, Tensor>, weak: &HashMap<String, Tensor>, stren
         .iter()
         .map(|(name, a)| {
             let b = weak.get(name).filter(|b| b.dims() == a.dims())?;
+            let a = a.to_dtype(DType::F32).ok()?;
+            let b = b.to_dtype(DType::F32).ok()?;
             let mixed = a.affine(t, 0.0).and_then(|x| b.affine(1.0 - t, 0.0).and_then(|y| x + y)).ok()?;
             Some((name.clone(), mixed))
         })
@@ -175,38 +216,46 @@ impl LoadedSrvgg {
 
     /// Loads the network onto each of `devices`; a tile is then shared between them in proportion to their speed.
     pub fn load_on(weights: &Path, devices: &[Device]) -> Result<Self, AiError> {
-        let len = std::fs::metadata(weights).map_err(|_| AiError::unsupported("The model file is not readable."))?.len();
-        if len > MAX_WEIGHTS_BYTES {
-            return Err(AiError::unsupported("The model file is far larger than Real-ESRGAN General v3."));
-        }
-        let bytes = std::fs::read(weights).map_err(|_| AiError::unsupported("The model file is not readable."))?;
-        let tensors = candle_core::safetensors::load_buffer(&bytes, &Device::Cpu)
-            .map_err(|e| AiError::unsupported(format!("The model file is not a safetensors file: {e}")))?;
+        let tensors = read_weights(weights)?;
         let lanes = lanes_for(&tensors, devices)?;
         let first = lanes.first().ok_or_else(|| AiError::invalid("no device to run the model on"))?;
-        let (scale, radius) = (first.net.scale as u32, first.net.radius() as u32);
+        let layout = SrvggLayout::from_net(&first.net);
         // Only the General model's file has the weak-denoise sibling the denoise strength blends with.
-        let general = weights.file_name().is_some_and(|n| n == crate::GENERAL_WEIGHTS);
-        let denoise = general
-            .then(|| std::fs::read(weights.with_file_name(crate::WEAK_DENOISE_WEIGHTS)).ok())
-            .flatten()
-            .and_then(|bytes| candle_core::safetensors::load_buffer(&bytes, &Device::Cpu).ok())
-            .map(|weak| Denoise { strong: tensors, weak, strength: 1.0 });
-        Ok(LoadedSrvgg { lanes, scale, radius, denoise })
+        let denoise = denoise_file(weights).filter(|p| p.is_file()).map(|sibling| {
+            let weak = sibling
+                .metadata()
+                .ok()
+                .filter(|m| m.len() <= MAX_WEIGHTS_BYTES)
+                .and_then(|_| std::fs::read(sibling).ok())
+                .and_then(|bytes| candle_core::safetensors::load_buffer(&bytes, &Device::Cpu).ok())
+                .filter(|tensors| tensors.iter().all(|(name, tensor)| crate::net::finite_f32(tensor, name).is_ok()));
+            Denoise { strong: tensors, weak, strength: 1.0 }
+        });
+        Ok(LoadedSrvgg { lanes, layout, denoise })
     }
 
-    /// Rebuilds the General model at denoise `strength` (0 to 1) when it has its weak-denoise sibling and the strength
-    /// moved; any other model is left as it is.
+    /// Reduced strength needs both sets of weights.
     fn set_denoise(&mut self, strength: f32) -> Result<(), AiError> {
-        let Some(denoise) = self.denoise.as_mut() else { return Ok(()) };
+        let Some(denoise) = self.denoise.as_mut() else {
+            return if strength < 1.0 { Err(AiError::unsupported("Reduced denoise needs the General model's denoise weights.")) } else { Ok(()) };
+        };
         let strength = strength.clamp(0.0, 1.0);
-        if (denoise.strength - strength).abs() < DENOISE_STEP {
+        if denoise.strength == strength {
             return Ok(());
         }
-        let blended = blend(&denoise.strong, &denoise.weak, strength)
-            .ok_or_else(|| AiError::unsupported("The weak-denoise weights are not the General model's network."))?;
+        let blended;
+        let weights = if strength == 1.0 {
+            &denoise.strong
+        } else {
+            blended = denoise
+                .weak
+                .as_ref()
+                .and_then(|weak| blend(&denoise.strong, weak, strength))
+                .ok_or_else(|| AiError::unsupported("The weak-denoise weights are not the General model's network."))?;
+            &blended
+        };
         let devices: Vec<Device> = self.lanes.iter().map(|l| l.device.clone()).collect();
-        self.lanes = lanes_for(&blended, &devices)?;
+        self.lanes = lanes_for(weights, &devices)?;
         denoise.strength = strength;
         Ok(())
     }
@@ -220,6 +269,9 @@ impl LoadedSrvgg {
     /// shared out in proportion to each device's measured speed (equally at first); each part carries the
     /// network's receptive radius of real rows around it, so the parts join exactly as one run would.
     pub fn upscale_rgb(&self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, AiError> {
+        if u64::from(w) * u64::from(h) > self.layout.max_pixels {
+            return Err(AiError::invalid("The picture is larger than one tile; send it in tiles."));
+        }
         let (wu, hu) = (w as usize, h as usize);
         if rgb.len() != wu * hu * 3 || w == 0 || h == 0 {
             return Err(AiError::invalid("The picture's size and its pixels do not match."));
@@ -244,7 +296,7 @@ impl LoadedSrvgg {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(AiError::invalid("a device's worker stopped")))).collect()
         });
-        let s = self.scale as usize;
+        let s = self.layout.scale as usize;
         let out_row = wu * s * 3;
         let mut result = Vec::with_capacity(rgb.len() * s * s);
         for (part, output) in parts.iter().zip(outputs) {
@@ -276,7 +328,7 @@ impl LoadedSrvgg {
             share += speed / total;
             let end = if lane + 1 == speeds.len() { h } else { ((f64::from(h) * share).round() as u32).min(h) };
             if end > start {
-                parts.push(Part { lane, core: (start, end), input: (start.saturating_sub(self.radius), (end + self.radius).min(h)) });
+                parts.push(Part { lane, core: (start, end), input: (start.saturating_sub(self.layout.context), (end + self.layout.context).min(h)) });
             }
             start = end;
         }
@@ -294,12 +346,12 @@ impl LoadedSrvgg {
 
     /// The network's scale.
     pub fn scale(&self) -> u32 {
-        self.scale
+        self.layout.scale
     }
 
     /// The parameter count.
     pub fn parameters(&self) -> usize {
-        self.lanes.first().map_or(0, |l| l.net.parameters())
+        self.layout.parameters as usize
     }
 }
 
@@ -354,7 +406,7 @@ impl LoadedModel for LoadedSrvgg {
         };
         let image = codecs::decode(bytes).map_err(|e| AiError::invalid(format!("The picture could not be read: {e}")))?;
         let (w, h) = image.dimensions();
-        if u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS {
+        if u64::from(w) * u64::from(h) > self.layout.max_pixels {
             return Err(AiError::invalid("The picture is larger than one tile; send it in tiles."));
         }
         let rgb = image.convert(ChannelLayout::Rgb, codecs::SampleType::U8).into_data();
@@ -371,4 +423,29 @@ impl LoadedModel for LoadedSrvgg {
         ctx.progress(100);
         Ok(vec![Output { payload: Payload::inline("image/png", png)?, label: None }])
     }
+}
+
+#[test]
+fn a_wide_tile_leaves_room_for_convolution_scratch() {
+    let channels = 2048;
+    let tensors = crate::net::tests::tensors(channels, 0, 4, 0.0, 0.0, 0.25);
+    let net = Srvgg::from_tensors(&tensors, &Device::Cpu).unwrap();
+    let layout = SrvggLayout::from_net(&net);
+    let input = layout.max_pixels * channels as u64 * 4;
+    let patches = input * 3 * 3;
+    assert!(input > 0 && patches + 2 * input < TILE_WORKING_BYTES);
+}
+
+#[test]
+fn admission_counts_the_companion_before_decoding_either_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join(crate::GENERAL_WEIGHTS);
+    let companion = dir.path().join(crate::WEAK_DENOISE_WEIGHTS);
+    let runner = SrvggRunner::new().unwrap();
+    std::fs::write(&primary, b"invalid").unwrap();
+    let alone = runner.memory_needed(&primary).unwrap();
+    assert!(alone >= TILE_WORKING_BYTES);
+    std::fs::copy(&primary, &companion).unwrap();
+    assert!(runner.memory_needed(&primary).unwrap() > alone);
+    assert!(runner.load(&primary).is_err());
 }

@@ -35,6 +35,7 @@ lightcraft-faces = { git = "https://github.com/storytold/lightcraft", rev = "ea0
 
 # internal
 repixel-core = { path = "crates/core" }
+repixel-gpu = { path = "crates/gpu" }
 repixel-image-io = { path = "crates/image-io" }
 repixel-tiling = { path = "crates/tiling" }
 repixel-faces = { path = "crates/faces" }

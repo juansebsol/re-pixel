@@ -1125,6 +1125,66 @@ fn split_shows_the_original_left_of_the_divider_and_space_held_shows_it_whole() 
 }
 
 #[test]
+fn reopening_adjustments_detects_a_repaired_denoise_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let inference = repixel_inference::Inference::with_store(dir.path().join("connections.json")).unwrap();
+    let primary = dir.path().join(repixel_inference::WEIGHTS_FILE);
+    let weak = dir.path().join("realesr-general-wdn-x4v3.safetensors");
+    // A one-channel synthetic 4× model with a zero residual.
+    let header = br#"{
+        "body.0.weight":{"dtype":"F32","shape":[1,3,3,3],"data_offsets":[0,108]},
+        "body.0.bias":{"dtype":"F32","shape":[1],"data_offsets":[108,112]},
+        "body.1.weight":{"dtype":"F32","shape":[1],"data_offsets":[112,116]},
+        "body.2.weight":{"dtype":"F32","shape":[48,1,3,3],"data_offsets":[116,1844]},
+        "body.2.bias":{"dtype":"F32","shape":[48],"data_offsets":[1844,2036]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.resize(bytes.len() + 2036, 0);
+    std::fs::write(&primary, bytes).unwrap();
+    std::fs::write(&weak, b"truncated").unwrap();
+    inference.install_upscaler(&primary).unwrap();
+    let (mut fixture, app) = window_over(Services::standard(Some(inference)), None);
+    let _picture = open_an_image(&mut fixture, &app);
+    // Keep the collapsed header target since the expanded section includes the controls.
+    let header = fixture.by_label("Adjustments").unwrap();
+    let download = |t: &String| t.starts_with("Download Denoise Weights");
+    fixture.click(&header).settle();
+    assert!(texts(&fixture).iter().any(download));
+    fixture.click(&header);
+    let closed = settle_until(&mut fixture, |t| !t.iter().any(download));
+    assert!(!closed.iter().any(download));
+    std::fs::copy(primary, weak).unwrap();
+    fixture.click(&header).settle();
+    assert!(app.borrow().as_ref().unwrap().denoise_ready());
+    assert!(texts(&fixture).iter().any(|s| s == "Denoise"));
+}
+
+#[test]
+fn unavailable_denoise_can_be_reset_by_keyboard_without_a_download() {
+    use craft::egui::{Key, Modifiers};
+    use craft::ui::testing::access::{focused_key, name};
+    let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
+    let _picture = open_an_image(&mut fixture, &app);
+    dispatch(&app, Command::EnhanceSetDenoise { amount: 50 });
+    fixture.settle();
+    open_section(&mut fixture, "Adjustments");
+    let reset = "Reset denoise to 100%";
+    assert!(fixture.by_label(reset).is_some());
+    let focused = |fixture: &Fixture| name(fixture.tree(), focused_key(fixture.tree())) == Some(reset);
+    for _ in 0..60 {
+        if focused(&fixture) {
+            break;
+        }
+        fixture.key(Key::Tab, Modifiers::NONE).settle();
+    }
+    assert!(focused(&fixture));
+    fixture.key(Key::Space, Modifiers::NONE).settle();
+    assert_eq!(app.borrow().as_ref().unwrap().engine().state().current().denoise, 100);
+    assert!(fixture.by_label(reset).is_none());
+    assert!(texts(&fixture).iter().any(|s| s.starts_with("Download Denoise Weights")));
+}
+
+#[test]
 fn adjustments_offer_denoise_only_for_the_general_model() {
     let (mut fixture, app) = window_over(Services::standard(None).with_upscaler(Arc::new(Nearest)), None);
     let _picture = open_an_image(&mut fixture, &app);

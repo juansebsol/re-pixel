@@ -56,7 +56,8 @@ pub(crate) fn run_pass(
     let height = h.checked_mul(scale).ok_or(TileError::TooLarge)?;
     // Every tile of a plan has one input height, so a band of it holds each row of tiles in turn.
     let tall = pass.plan.tiles.first().map_or(0, |t| t.input.h * scale);
-    let mut blend = if blended(runner) { Some(Blend::new(width, tall, 3)?) } else { None };
+    let windowed = runner.windows().is_some();
+    let mut blend = if windowed || runner.blends() { Some(Blend::new(width, tall, 3)?) } else { None };
     let mut sized = Resampled::new((pass.size.0 * scale, pass.size.1 * scale), to)?;
     let mut rows = pass.plan.tiles.chunk_by(|a, b| a.core.y == b.core.y).peekable();
     while let Some(row) = rows.next() {
@@ -65,10 +66,10 @@ pub(crate) fn run_pass(
             Some(blend) => {
                 for tile in row {
                     let out = run_tile(runner, &rgb, (w, h), tile, cancel)?;
-                    if runner.windows().is_some() {
+                    if windowed {
                         blend.add_hann(tile, scale, (w, h), &out)?;
                     } else {
-                        blend.add(tile, scale, runner.context(), (w, h), &out)?;
+                        blend.add(tile, scale, pass.plan.context, (w, h), &out)?;
                     }
                     counter.tile();
                 }

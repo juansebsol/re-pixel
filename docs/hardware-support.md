@@ -28,6 +28,29 @@ an earlier community test with the Linux restriction removed, it ran on an AMD R
 
 RePixel matches Burn's selected GPU to a Vulkan or OpenGL adapter and checks that it can compute. Software renderers and unidentified adapters cannot download Fine detail or the shared dust and color model. Full Fine detail, dust removal and colorization need 15 GiB of reported RAM. Light needs 7 GiB with dedicated graphics. On shared GPUs both versions keep the 15 GiB check because the GPU uses system memory too. A nominal 16 GB computer may reserve some RAM for hardware.
 
+RePixel sizes GPU tiles to fit the selected Linux adapter. These are the largest square inputs allowed by the published models on the tested M1, including context.
+
+| Model | OpenGL (128 MiB) | Apple Vulkan (512 MiB) |
+| --- | ---: | ---: |
+| General and Art on Burn | 724 × 724 | 1024 × 1024 |
+| Compression repair, Web Photo and Text | 512 × 512 | 768 × 768 |
+| Photo | 181 × 181 | 256 × 256 |
+| Photo Fast | 181 × 181 | 362 × 362 |
+
+General and Art keep their CPU limits. The desktop normally sends at most 580 × 580 for these two models. Photo reads the output width and attention head counts from the weights. It checks the space for each tile after padding both sides to multiples of 32. A Photo model with 128 output channels fits a 128 × 128 tile on the M1’s OpenGL driver. When the adapter limit is unknown, RePixel keeps the usual model limits.
+
+On Linux, General and Art on Burn read the feature width from the weights. A 128-channel General model fits a 512 × 512 tile on the M1’s OpenGL driver. Web Photo reads the widths of the layers it uses. A 160-channel mixer fits a 457 × 457 tile on the same driver.
+
+General, Art and Web Photo require 4× weights. RePixel checks the scale and available tile size before replacing the installed file. Web Photo needs a tile edge of at least 81 pixels to leave room for overlap. It also checks for missing tensors, incorrect shapes and unsupported data types.
+
+General and Art use Candle for compatible half-precision or mixed-precision imports. The Burn GPU route requires 32-bit floats for every convolution, bias and activation slope in the primary file. Each 3×3 convolution adds one pixel of context around a tile. Candle plans each tile with a 1.25 GiB working budget per device. That includes overlapping tensors and temporary buffers for 3×3 convolutions. Wider networks use smaller tiles. Before loading, Candle adds an allowance for the model files and converted weights based on file sizes. The app also needs memory for the image, runtime and export.
+
+General blends denoise weights in 32-bit precision. Strengths below 100% require a compatible companion file. Adding, replacing or removing the companion file during a run stops the image. The next run loads the current weights. If the companion is missing, incompatible, malformed or contains non-finite values, open Adjustments and choose **Reset denoise to 100%**. General then uses its original weights. Reinstall the denoise weights to use lower strengths.
+
+You can download or install a named model while another model processes images. Jobs that need the same model must wait for its installation to finish, and vice versa. For a single file whose model RePixel has to identify, finish queued and running enhancements first. If another program changes the selected weights while RePixel is processing an image, the enhancement stops. Run the image again after the replacement finishes.
+
+Reinstalling an upscaler releases its loaded copy so the next request uses the new weights. RePixel also refreshes the cached tile limit when the path, file size or modification time changes. Linux checks file identity and change time as well.
+
 The driver also limits the size of a single GPU buffer. Even in low memory mode the decoder stores a full layer of 256 channels. Fine detail needs a buffer of 512 MiB with FP16 or 1 GiB with FP32. Dust removal and colorization need 288 MiB with FP16 or 576 MiB with FP32. The transformer widens 512 tokens at a time on Linux, so each FP32 batch takes 36 MiB. An Apple M1 tested on Linux exposed a 128 MiB OpenGL limit, so these models cannot run on that configuration.
 
 General and Art prefer the GPU on integrated Linux systems. Dedicated cards use block transfers for large models and require 4 GB of graphics memory. If the driver does not expose its size, confirm the capacity before downloading. Linux time estimates appear after a local run.
@@ -38,7 +61,9 @@ Fine detail defaults to low memory mode on Linux. It uploads one block at a time
 
 ### Experimental Vulkan on Apple silicon
 
-On ARM64 Linux, start this build with `REPIXEL_APPLE_VULKAN=1 repixel` to let the diffusion models use an integrated Apple M-series Vulkan adapter even if it reports no conformance version. Only enable this for testing. If setup fails, RePixel falls back to normal GPU selection and buffer checks. Unset the variable to restore the default. The 128 MiB OpenGL limit on the tested M1 still prevents Fine detail from running through OpenGL.
+On ARM64 Linux, start this build with `REPIXEL_APPLE_VULKAN=1 repixel` to let all Burn models use an integrated Apple M-series Vulkan adapter even if it reports no conformance version. Only enable this for testing. If setup fails, RePixel falls back to normal GPU selection and buffer checks. Unset the variable to restore the default. The 128 MiB OpenGL limit on the tested M1 still prevents Fine detail from running through OpenGL.
+
+General and Art use this device when bound to Burn. Reinstall either model to move an older processor binding to the GPU. Photo, Photo Fast, Web Photo, Text, compression repair, face restoration, both Fine detail versions, dust removal and colorization share the device. The window renderer, face detector and CPU routes are independent.
 
 The experimental path submits up to two GPU tasks at once. On FP16 adapters it limits each storage binding to at most 512 MiB, which also bounds CubeCL’s bandwidth probe. The VAE processes large layers in strips even when the transformer stays on the GPU. It caps the usual FP32 convolution scratch matrix at 36 MiB and releases unused buffers before each change in spatial resolution. At synchronized layer and block boundaries, it checks Linux memory pressure. When the ten-second `full` average reaches 1%, it releases idle GPU buffers and pauses for 16 ms. A missing pressure file leaves the computation running.
 
@@ -51,7 +76,7 @@ An [earlier build on a 16 GB M1](https://github.com/nabekhan/re-pixel/blob/75e92
 Run the synthetic GPU tests from the checkout before reporting hardware support. The flag makes a missing hardware adapter fail the test. With `REPIXEL_APPLE_VULKAN=1` it also fails if Apple Vulkan setup falls back to another device. Record the adapter and any skipped checks. Full model comparisons still require cached weights.
 
 ```sh
-REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-diffusion -p repixel-inference --test it -- --nocapture --test-threads=1
+REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-burn -p repixel-upscale-diffusion -p repixel-inference --test it -- --nocapture --test-threads=1
 ```
 
 To time all four reference images on Apple Vulkan, run the following with verified Fine detail weights in the model cache. The first tile includes kernel tuning. The other three reuse the same model.

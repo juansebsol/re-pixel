@@ -21,7 +21,14 @@ static CARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn gpu() -> Option<std::sync::MutexGuard<'static, ()>> {
     // A card test that fails leaves the lock poisoned; the next one still runs.
     let card = CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if graphics_card_answers() {
+    let answers = graphics_card_answers();
+    if std::env::var("REPIXEL_GPU_REQUIRED").as_deref() == Ok("1") {
+        assert!(answers && repixel_gpu::device().identity().is_some_and(|id| id.physical.is_some()), "hardware GPU required for this test");
+        if std::env::var("REPIXEL_APPLE_VULKAN").as_deref() == Ok("1") {
+            assert!(repixel_gpu::apple_vulkan(), "Apple Vulkan initialization fell back to the default device");
+        }
+    }
+    if answers {
         return Some(card);
     }
     eprintln!("skipped: no graphics card answers on this computer");
@@ -44,6 +51,21 @@ fn synthetic_weights(dir: &Path) -> PathBuf {
     let path = dir.join("synthetic.safetensors");
     candle_core::safetensors::save(&map, &path).unwrap();
     path
+}
+
+#[test]
+fn nonfinite_primary_tensors_are_rejected_before_inference() {
+    let Some(_card) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_weights(dir.path());
+    let original = candle_core::safetensors::load(&path, &Device::Cpu).unwrap();
+    for name in ["body.0.weight", "body.1.weight", "body.4.bias"] {
+        let mut tensors = original.clone();
+        tensors.insert(name.into(), Tensor::full(f32::NAN, original[name].shape(), &Device::Cpu).unwrap());
+        candle_core::safetensors::save(&tensors, &path).unwrap();
+        assert!(repixel_upscale_candle::check_weights(&path).is_err(), "{name}");
+        assert!(LoadedBurn::load(&path).is_err(), "{name}");
+    }
 }
 
 fn picture(w: u32, h: u32) -> Vec<u8> {
@@ -118,7 +140,7 @@ fn tiles_on_new_threads_reuse_the_cards_memory() {
             std::thread::spawn(move || model.lock().unwrap().upscale_rgb(&rgb, w, h).unwrap()).join().unwrap();
         }
     };
-    let reserved = || burn::prelude::Device::default().memory_pool_usage().expect("Burn's GPU backend reports its pools").bytes_reserved;
+    let reserved = || repixel_gpu::device().memory_pool_usage().expect("Burn's GPU backend reports its pools").bytes_reserved;
     // The first tiles choose kernels (autotune) and fill the pool.
     tiles_on_new_threads(2);
     let warm = reserved();
@@ -144,7 +166,7 @@ fn a_model_loaded_again_reuses_the_cards_memory() {
             std::thread::spawn(move || LoadedBurn::load(&weights).unwrap().upscale_rgb(&rgb, w, h).unwrap()).join().unwrap();
         }
     };
-    let reserved = || burn::prelude::Device::default().memory_pool_usage().expect("Burn's GPU backend reports its pools").bytes_reserved;
+    let reserved = || repixel_gpu::device().memory_pool_usage().expect("Burn's GPU backend reports its pools").bytes_reserved;
     loads_on_new_threads(2);
     let warm = reserved();
     loads_on_new_threads(4);
@@ -275,6 +297,30 @@ fn real_plksr_matches_an_independent_onnx_runtime() {
 }
 
 #[test]
+fn photo_fast_output_features_fit_the_selected_vulkan_device() {
+    let Some(_card) = gpu() else { return };
+    if let Some((_, limit)) = repixel_gpu::apple_adapter() {
+        let pixels = repixel_upscale_burn::rrdb_max_pixels();
+        assert!(pixels > 0 && pixels * 16 * 64 * 4 <= limit);
+    }
+}
+
+#[test]
+fn compression_repair_handles_a_tile_above_the_m1_opengl_buffer_limit() {
+    if std::env::var("REPIXEL_APPLE_VULKAN").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(weights) = cached("1xDeJPG_realplksr_otf/1xDeJPG_realplksr_otf.safetensors") else { return };
+    let Some(_card) = gpu() else { return };
+    let model = LoadedBurn::load_as(&weights, Kind::RealPlksr).unwrap();
+    let (w, h) = (736, 669);
+    let rgb = scene(w, h);
+    let repaired = model.upscale_rgb(&rgb, w, h).unwrap();
+    assert_eq!(repaired.len(), rgb.len());
+    assert!(repaired != rgb && repaired.windows(2).any(|pair| pair[0] != pair[1]));
+}
+
+#[test]
 fn the_web_photo_model_loads_and_enlarges() {
     let Some(weights) = cached("4xNomosWebPhoto_RealPLKSR/4xNomosWebPhoto_RealPLKSR.safetensors") else { return };
     let Some(_card) = gpu() else { return };
@@ -328,6 +374,9 @@ fn real_esrgan_x4plus_loads_and_enlarges_and_is_not_taken_for_another_network() 
     let model = LoadedBurn::load(&weights).unwrap();
     assert_eq!(model.scale(), 4);
     let (w, h) = (40, 32);
+    let side = repixel_upscale_burn::rrdb_max_pixels().isqrt() as u32 + 1;
+    let error = model.upscale_rgb(&vec![0; (side * side * 3) as usize], side, side).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
     let out = model.upscale_rgb(&scene(w, h), w, h).unwrap();
     assert_eq!(out.len(), (w * 4 * h * 4 * 3) as usize);
     // The disc in the middle stays blue and the corners stay dark blue: the network keeps the picture.

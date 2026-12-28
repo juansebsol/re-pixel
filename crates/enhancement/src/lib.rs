@@ -44,7 +44,7 @@ use craft::develop::raster::Image as Plane;
 use craft::develop::raster::resample::{Filter, resize};
 use repixel_core::{CoreError, Dimensions, NativeScale, ScalePlan, ScaleRequest, SourceDetail};
 pub use repixel_inference::TilePoll;
-use repixel_inference::{Inference, TileJob, UpscaleModel, UpscaleStatus};
+use repixel_inference::{Inference, ModelRun, TileJob, Tiling, UpscaleModel, UpscaleStatus};
 use repixel_tiling::TileError;
 pub use repixel_tiling::Windows;
 use std::borrow::Cow;
@@ -126,6 +126,16 @@ pub trait TileRunner: Send + Sync {
         self.start(rgb, w, h)
     }
 
+    /// Options to carry into a file-backed run.
+    fn tile_options(&self) -> TileOptions {
+        TileOptions::default()
+    }
+
+    /// Keep a file-backed model unchanged until the whole image finishes.
+    fn begin_run(&self) -> Result<Option<ModelRun<'_>>, String> {
+        Ok(None)
+    }
+
     /// Check resources that can change between choosing a model and starting its first tile.
     fn before_run(&self) -> Result<(), String> {
         Ok(())
@@ -155,6 +165,14 @@ impl<'a> WithOptions<'a> {
 }
 
 impl TileRunner for WithOptions<'_> {
+    fn tile_options(&self) -> TileOptions {
+        self.options
+    }
+
+    fn begin_run(&self) -> Result<Option<ModelRun<'_>>, String> {
+        self.runner.begin_run()
+    }
+
     fn ready(&self) -> Result<String, String> {
         self.runner.ready()
     }
@@ -361,6 +379,10 @@ impl ModelTiles {
 }
 
 impl TileRunner for ModelTiles {
+    fn begin_run(&self) -> Result<Option<ModelRun<'_>>, String> {
+        self.inference.begin_run(self.model).map(Some)
+    }
+
     fn ready(&self) -> Result<String, String> {
         match self.inference.status(self.model) {
             UpscaleStatus::Ready { model, .. } => Ok(model),
@@ -425,6 +447,7 @@ impl TileRunner for ModelTiles {
 /// A runner with several native scales held at one of them for a run: its scale, windows and tiles are that
 /// scale's (a fixed-window model's tile size says the scale).
 struct AtScale<'a> {
+    run: Option<&'a ModelRun<'a>>,
     runner: &'a dyn TileRunner,
     scale: u32,
 }
@@ -475,11 +498,15 @@ impl TileRunner for AtScale<'_> {
     }
 
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
-        self.runner.start(rgb, w, h)
+        if self.run.is_none() {
+            return self.runner.start(rgb, w, h);
+        }
+        self.start_with(rgb, w, h, &self.runner.tile_options())
     }
 
     fn start_with(&self, rgb: Vec<u8>, w: u32, h: u32, options: &TileOptions) -> Result<Box<dyn RunningTile>, String> {
-        self.runner.start_with(rgb, w, h, options)
+        let Some(run) = self.run else { return self.runner.start_with(rgb, w, h, options) };
+        run.start_tile_with(rgb, w, h, options.denoise, options.creativity).map(|job| Box::new(job) as Box<dyn RunningTile>).map_err(|e| e.to_string())
     }
 }
 
@@ -559,12 +586,13 @@ pub fn upscale(
     progress: &mut dyn FnMut(u32, u32),
 ) -> Result<Enhanced, EnhanceError> {
     let model = runner.ready().map_err(EnhanceError::NotReady)?;
+    let run = runner.begin_run().map_err(EnhanceError::NotReady)?;
     // A request the source cannot take is refused before any model work.
     let Run { plan, detail: k, passes: Passes { sizes, plans } } = plan_run(runner, picture, request, detail)?;
     let (w, h) = (picture.dimensions.width(), picture.dimensions.height());
     let (tw, th) = (plan.target.width(), plan.target.height());
     let scale = plan.native.get();
-    let at = AtScale { runner, scale };
+    let at = AtScale { runner, scale, run: run.as_ref() };
     let runner: &dyn TileRunner = &at;
     let total = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
     // Asked last, just before the first tile: what it reads (free graphics-card memory) is the state now.
@@ -585,6 +613,9 @@ pub fn upscale(
         } else {
             (run_pass(runner, pass, &mut counter, cancel)?, (pw * scale, ph * scale))
         };
+    }
+    if let Some(run) = &run {
+        run.check().map_err(EnhanceError::Model)?;
     }
     let rgb = if size == (tw, th) { current } else { resample(&current, 3, (size.0 as usize, size.1 as usize), (tw as usize, th as usize), Filter::Lanczos3) };
     let alpha = translucent(picture.rgba).then(|| {
@@ -630,7 +661,7 @@ fn plan_run(runner: &dyn TileRunner, picture: Picture<'_>, request: ScaleRequest
     };
     let start = (w.div_ceil(k).max(1), h.div_ceil(k).max(1));
     let to = (target.width(), target.height());
-    let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, to) };
+    let at = AtScale { runner, run: None, scale: pick_scale(&runner.scales(), start, to) };
     let plan = ScalePlan::new(picture.dimensions, request, NativeScale::new(at.scale)?)?;
     let passes = plan_passes(&at, start, to)?;
     if let Some(strips) = strips::memory(&at, &passes, to) {
@@ -702,7 +733,7 @@ fn workload_at(runner: &dyn TileRunner, source: Dimensions, request: ScaleReques
     let k = k.max(1);
     let start = (source.width().div_ceil(k).max(1), source.height().div_ceil(k).max(1));
     let (tw, th) = (target.width(), target.height());
-    let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, (tw, th)) };
+    let at = AtScale { runner, run: None, scale: pick_scale(&runner.scales(), start, (tw, th)) };
     let Passes { sizes, plans } = plan_passes(&at, start, (tw, th))?;
     let tiles = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
     Ok(Workload { scale: at.scale, passes: u32::try_from(sizes.len()).unwrap_or(u32::MAX), tiles })
@@ -776,14 +807,11 @@ pub fn repair(
         .collect())
 }
 
-fn tile_window(runner: &dyn TileRunner) -> Result<u32, EnhanceError> {
-    let context = runner.context();
+fn tile_window(runner: &dyn TileRunner, context: u32) -> Result<u32, EnhanceError> {
     if runner.blends() {
-        let edge = u32::try_from(runner.max_tile_pixels().isqrt()).unwrap_or(u32::MAX);
-        if edge <= 2 * context + 16 {
-            return Err(EnhanceError::Invalid("the model's tiles are too small for their overlap".to_owned()));
-        }
-        return Ok(edge);
+        return Tiling { context, max_pixels: runner.max_tile_pixels(), blends: true }
+            .usable_edge()
+            .ok_or_else(|| EnhanceError::Invalid("the model's tiles are too small for their overlap".to_owned()));
     }
     Ok(tile_core(runner.max_tile_pixels(), context)? + 2 * context)
 }
@@ -791,6 +819,7 @@ fn tile_window(runner: &dyn TileRunner) -> Result<u32, EnhanceError> {
 /// How one pass is cut: its tiles, over the picture padded to `padded` (the picture's own size unless the model takes
 /// whole windows larger than it).
 struct PassPlan {
+    context: u32,
     tiles: Vec<repixel_tiling::Tile>,
     padded: (u32, u32),
 }
@@ -801,9 +830,13 @@ fn plan_pass(runner: &dyn TileRunner, size: (u32, u32)) -> Result<PassPlan, Enha
     match runner.windows() {
         Some(windows) => {
             let padded = (size.0.max(windows.side), size.1.max(windows.side));
-            Ok(PassPlan { tiles: repixel_tiling::plan_windows(padded.0, padded.1, windows)?, padded })
+            Ok(PassPlan { tiles: repixel_tiling::plan_windows(padded.0, padded.1, windows)?, padded, context: 0 })
         }
-        None => Ok(PassPlan { tiles: repixel_tiling::plan_uniform(size.0, size.1, tile_window(runner)?, runner.context())?, padded: size }),
+        None => {
+            let context = runner.context();
+            let tiles = repixel_tiling::plan_uniform(size.0, size.1, tile_window(runner, context)?, context)?;
+            Ok(PassPlan { tiles, padded: size, context })
+        }
     }
 }
 
@@ -871,7 +904,7 @@ fn run_pass(runner: &dyn TileRunner, pass: Pass<'_>, counter: &mut Counter<'_>, 
         let out = run_tile(runner, &rgb, (w, h), tile, cancel)?;
         match blend.as_mut() {
             Some(blend) if windowed => blend.add_hann(tile, scale, (w, h), &out)?,
-            Some(blend) => blend.add(tile, scale, runner.context(), (w, h), &out)?,
+            Some(blend) => blend.add(tile, scale, pass.plan.context, (w, h), &out)?,
             None => repixel_tiling::place(&mut result, w, h, 3, scale, tile, &out)?,
         }
         counter.tile();
@@ -921,12 +954,10 @@ pub fn detail_scale(rgba: &[u8], width: u32, height: u32) -> u32 {
 
 /// The tile core edge for a model taking `max_pixels` with `context` around each core.
 fn tile_core(max_pixels: u64, context: u32) -> Result<u32, EnhanceError> {
-    let edge = u32::try_from(max_pixels.isqrt()).unwrap_or(u32::MAX);
-    let core = edge.saturating_sub(context.saturating_mul(2)).min(MAX_CORE);
-    if core < 16 {
-        return Err(EnhanceError::Invalid("the model's tiles are too small for its own context".to_owned()));
-    }
-    Ok(core)
+    let edge = Tiling { context, max_pixels, blends: false }
+        .usable_edge()
+        .ok_or_else(|| EnhanceError::Invalid("the model's tiles are too small for its own context".to_owned()))?;
+    Ok((edge - 2 * context).min(MAX_CORE))
 }
 
 /// Waits for a tile, cancelling it when asked.

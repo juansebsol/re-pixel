@@ -41,6 +41,8 @@ pub struct Engine {
     worker: Worker,
     /// The stop flag of each unfinished job.
     cancels: HashMap<JobId, Arc<AtomicBool>>,
+    /// The models each queued or running enhancement chose, even if settings change later.
+    enhancing: HashMap<JobId, Vec<DownloadModel>>,
     /// Each image's enhanced pixels.
     results: HashMap<ImageId, Arc<DisplayImage>>,
     /// The images with pixels held, least recently made or selected first.
@@ -86,6 +88,7 @@ impl Engine {
             next_job: 1,
             worker,
             cancels: HashMap::new(),
+            enhancing: HashMap::new(),
             results: HashMap::new(),
             result_order: Vec::new(),
             result_budget: DEFAULT_RESULT_BUDGET,
@@ -185,6 +188,14 @@ impl Engine {
             }
             Command::ModelsInstall { .. } if self.services.inference.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_AI });
+            }
+            Command::ModelsInstall { .. } if !self.enhancing.is_empty() => {
+                return Err(EngineError::NotReady("Wait for enhancement to finish or cancel it before installing a model.".to_owned()));
+            }
+            Command::ModelsInstallFiles { model, .. } | Command::ModelsDownload { model, .. }
+                if self.enhancing.values().any(|models| models.contains(model)) =>
+            {
+                return Err(EngineError::NotReady("Wait for enhancement to finish or cancel it before installing this model.".to_owned()));
             }
             Command::ModelsFolder | Command::ModelsSetFolder { .. } | Command::ModelsResetFolder if self.services.inference.is_none() => {
                 return Err(EngineError::Unavailable { command: command.id(), reason: NO_AI });
@@ -754,9 +765,27 @@ impl Engine {
         }
     }
 
-    /// Refuses `settings` that ask for dust and scratches to be removed, or for the picture to be colorized, when that cannot
-    /// be done.
-    fn restoring_for_run(&self, settings: &EnhanceSettings) -> Result<(), EngineError> {
+    fn enhancement_models(&self, settings: &EnhanceSettings) -> Vec<DownloadModel> {
+        let mut models = Vec::new();
+        if settings.enlarges() {
+            models.push(DownloadModel::upscaler(self.state.runs(settings.model)));
+            if settings.faces.fraction().is_some() {
+                models.push(DownloadModel::Faces);
+            }
+            if settings.compression_fraction().is_some() {
+                models.push(DownloadModel::Compression);
+            }
+        }
+        if settings.dust != DustRemoval::Off || settings.colorize != Colorize::Off {
+            models.push(DownloadModel::Dust);
+        }
+        models
+    }
+
+    fn check_run_models(&self, settings: &EnhanceSettings) -> Result<(), EngineError> {
+        if self.enhancement_models(settings).into_iter().any(|model| self.active_download(model).is_some()) {
+            return Err(EngineError::NotReady("Wait for this model to finish downloading or cancel its download before enhancing.".to_owned()));
+        }
         let wanted = [
             (settings.dust != DustRemoval::Off, &self.services.dust, "Remove dust and scratches"),
             (settings.colorize != Colorize::Off, &self.services.colorize, "Colorize"),
@@ -916,7 +945,7 @@ impl Engine {
         let image = self.target_image(id)?.clone();
         // Refused now, not after a decode: a malformed request or a model that cannot run.
         let _ = image.settings.target_for(image.input())?;
-        self.restoring_for_run(&image.settings)?;
+        self.check_run_models(&image.settings)?;
         if !image.settings.enlarges() {
             return self.queue_enhance(&image, save, None);
         }
@@ -959,8 +988,11 @@ impl Engine {
             straighten: image.straighten,
         });
         let outcome = self.queue(JobKind::Enhance, Some(image.id), image.file_name(), task)?;
-        if let (Outcome::Started { job }, Some(save)) = (&outcome, save) {
-            self.saves.insert(job.id, save);
+        if let Outcome::Started { job } = &outcome {
+            self.enhancing.insert(job.id, self.enhancement_models(&settings));
+            if let Some(save) = save {
+                self.saves.insert(job.id, save);
+            }
         }
         Ok(outcome)
     }
@@ -996,7 +1028,7 @@ impl Engine {
         }
         let mut planned = Vec::with_capacity(todo.len());
         for image in todo {
-            self.restoring_for_run(&image.settings)?;
+            self.check_run_models(&image.settings)?;
             if !image.settings.enlarges() {
                 planned.push((image, None));
                 continue;
@@ -1212,6 +1244,7 @@ impl Engine {
         }
         if finished {
             self.cancels.remove(&id);
+            self.enhancing.remove(&id);
             self.saves.remove(&id);
             self.exported_from.remove(&id);
         }
@@ -2194,6 +2227,184 @@ mod tests {
         assert_eq!(e.execute(Command::EnhanceRun { id: None, save: None }), Err(EngineError::NotReady("No model is installed.".into())));
         assert!(e.state().jobs.is_empty());
         assert!(matches!(e.execute(Command::ExportRun { id: None, spec: ExportSpec::default(), folder: None }), Err(EngineError::NoResult(_))));
+    }
+
+    // A zero residual gives nearest-neighbour output. Change precision one layer at a time.
+    fn write_srvgg(file: &std::path::Path, half: &str, width: usize) {
+        let mut header = serde_json::Map::new();
+        let mut end = 0;
+        for (name, shape) in
+            [("0.weight", vec![width, 3, 3, 3]), ("0.bias", vec![width]), ("1.weight", vec![width]), ("2.weight", vec![48, width, 3, 3]), ("2.bias", vec![48])]
+        {
+            let start = end;
+            let small = half == "all" || half == name;
+            let dtype = if small { "F16" } else { "F32" };
+            end += shape.iter().product::<usize>() * if small { 2 } else { 4 };
+            header.insert(format!("body.{name}"), serde_json::json!({"dtype":dtype,"shape":shape,"data_offsets":[start,end]}));
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        bytes.resize(bytes.len() + end, 0);
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    #[test]
+    fn wider_half_weights_reduce_the_cpu_tile_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let inference = repixel_inference::Inference::with_store(dir.path().join("connections.json")).unwrap();
+        let file = dir.path().join(repixel_inference::WEIGHTS_FILE);
+        write_srvgg(&file, "all", 64);
+        inference.install_upscaler(&file).unwrap();
+        let ordinary = inference.tiling(UpscaleModel::General);
+        // Keep a full core and both margins for the published General model.
+        assert!(ordinary.usable_edge().unwrap() >= repixel_enhancement::MAX_CORE + 2 * 34);
+        write_srvgg(&file, "all", 256);
+        let wide = inference.tiling(UpscaleModel::General);
+        assert!(wide.usable_edge().is_some());
+        assert!(wide.max_pixels * 256 <= ordinary.max_pixels * 64);
+        let side = wide.max_pixels.isqrt() as u32 + 1;
+        assert!(inference.start_tile(vec![0; (side * side * 3) as usize], side, side).is_err());
+    }
+
+    #[test]
+    fn nonfinite_primary_weights_block_import_and_replaced_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let inference = repixel_inference::Inference::with_store(dir.path().join("connections.json")).unwrap();
+        let file = dir.path().join(repixel_inference::WEIGHTS_FILE);
+        for main in ["all", "none"] {
+            write_srvgg(&file, main, 4);
+            inference.install_upscaler(&file).unwrap();
+            assert!(matches!(inference.status(UpscaleModel::General), repixel_inference::UpscaleStatus::Ready { .. }));
+            // Replace the installed primary without changing its header or precision.
+            let mut broken = std::fs::read(&file).unwrap();
+            let infinity: &[u8] = if main == "all" { &0x7c00u16.to_le_bytes() } else { &f32::INFINITY.to_le_bytes() };
+            let last = broken.len() - infinity.len();
+            broken[last..].copy_from_slice(infinity);
+            std::fs::write(&file, broken).unwrap();
+            assert!(matches!(inference.status(UpscaleModel::General), repixel_inference::UpscaleStatus::Unavailable { .. }));
+            assert!(inference.start_tile_with(UpscaleModel::General, vec![80; 16 * 16 * 3], 16, 16, None, None).is_err());
+            assert!(inference.install_upscaler(&file).is_err());
+            write_srvgg(&file, main, 4);
+            assert!(matches!(inference.status(UpscaleModel::General), repixel_inference::UpscaleStatus::Ready { .. }));
+        }
+    }
+
+    #[test]
+    fn imported_half_weights_stay_consistent_across_desktop_tiles() {
+        use repixel_core::{ScaleRequest, SourceDetail};
+        use repixel_enhancement::{ModelTiles, Picture, TileOptions, WithOptions, upscale};
+        let dir = tempfile::tempdir().unwrap();
+        let inference = Arc::new(repixel_inference::Inference::with_store(dir.path().join("connections.json")).unwrap());
+        let file = dir.path().join(repixel_inference::WEIGHTS_FILE);
+        let weak = dir.path().join("realesr-general-wdn-x4v3.safetensors");
+        let write = |half: &str| write_srvgg(&file, half, 4);
+        let model = ModelTiles::new(inference.clone(), UpscaleModel::General);
+        let rgba = vec![80; 1200 * 8 * 4];
+        let picture = Picture { dimensions: Dimensions::new(1200, 8).unwrap(), rgba: &rgba };
+        let run = |denoise, progress: &mut dyn FnMut(u32, u32)| {
+            let runner = WithOptions::new(&model, TileOptions { denoise, ..Default::default() });
+            upscale(&runner, picture, ScaleRequest::Factor { factor: 4.0 }, SourceDetail::Full, &AtomicBool::new(false), progress)
+        };
+        for half in ["all", "none", "0.weight", "1.weight", "2.bias"] {
+            write(half);
+            inference.install_upscaler(&file).unwrap();
+            let result = run(None, &mut |done, total| {
+                if done == 1 {
+                    assert!(total > 1);
+                    assert!(inference.install_upscaler(&file).is_err());
+                }
+            })
+            .unwrap();
+            assert!(result.tiles > 1);
+            assert!(result.rgba.iter().all(|&v| v == 80));
+        }
+        let changed = run(None, &mut |done, _| {
+            if done == 1 {
+                write("all");
+            }
+        });
+        assert!(matches!(changed, Err(repixel_enhancement::EnhanceError::Model(_))));
+        run(None, &mut |_, _| {}).unwrap();
+
+        // Add a companion after loading the model, then replace only its output bias between tiles.
+        for (main, companion) in [("all", "none"), ("none", "all")] {
+            write(companion);
+            let mut bytes = std::fs::read(&file).unwrap();
+            write(main);
+            inference.install_upscaler(&file).unwrap();
+            run(None, &mut |_, _| {}).unwrap();
+            std::fs::write(&weak, &bytes).unwrap();
+            assert!(inference.denoise_available());
+            let half: &[u8] = if companion == "all" { &0x3800u16.to_le_bytes() } else { &0.5f32.to_le_bytes() };
+            let bias = bytes.len() - 48 * half.len();
+            bytes[bias..].copy_from_slice(&half.repeat(48));
+            let changed = run(Some(0.5), &mut |done, _| {
+                if done == 1 {
+                    std::fs::write(&weak, &bytes).unwrap();
+                }
+            });
+            assert!(matches!(changed, Err(repixel_enhancement::EnhanceError::Model(_))));
+            let retry = run(Some(0.5), &mut |_, _| {}).unwrap();
+            assert!(retry.rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[0] > 80));
+            let full = run(Some(1.0), &mut |_, _| {}).unwrap();
+            let adjacent = run(Some(0.99), &mut |_, _| {}).unwrap();
+            assert_ne!(full.rgba[0], adjacent.rgba[0]);
+            assert_eq!(run(Some(1.0), &mut |_, _| {}).unwrap().rgba, full.rgba);
+
+            // A valid header can still describe a tensor containing NaN.
+            let mut invalid = bytes.clone();
+            let nan: &[u8] = if companion == "all" { &0x7e00u16.to_le_bytes() } else { &f32::NAN.to_le_bytes() };
+            invalid[bias..].copy_from_slice(&nan.repeat(48));
+            std::fs::write(&weak, invalid).unwrap();
+            assert!(!inference.denoise_available());
+            assert!(matches!(run(Some(0.5), &mut |_, _| {}), Err(repixel_enhancement::EnhanceError::Model(_))));
+            assert_eq!(run(Some(1.0), &mut |_, _| {}).unwrap().rgba, full.rgba);
+
+            std::fs::write(&weak, b"truncated").unwrap();
+            assert!(!inference.denoise_available());
+            assert!(matches!(run(Some(0.5), &mut |_, _| {}), Err(repixel_enhancement::EnhanceError::Model(_))));
+            assert_eq!(run(Some(1.0), &mut |_, _| {}).unwrap().rgba, full.rgba);
+            std::fs::write(&weak, &bytes).unwrap();
+            assert!(inference.denoise_available());
+            assert_eq!(run(Some(0.5), &mut |_, _| {}).unwrap().rgba, retry.rgba);
+
+            std::fs::remove_file(&weak).unwrap();
+            assert!(matches!(run(Some(0.5), &mut |_, _| {}), Err(repixel_enhancement::EnhanceError::Model(_))));
+            let plain = run(Some(1.0), &mut |_, _| {}).unwrap();
+            assert!(plain.rgba.iter().all(|&v| v == 80));
+        }
+    }
+
+    #[test]
+    fn enhancements_and_named_installs_only_block_each_other_for_the_same_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let inference = repixel_inference::Inference::with_store(dir.path().join("connections.json")).unwrap();
+        let held = Arc::new(Nearest { scale: 4, hold: true, ready: Ok("Stand-in".into()) });
+        let mut e = Engine::new(Services::standard(Some(inference)).with_upscaler(held));
+        let path = real_png(dir.path(), "input", 8, 8);
+        e.execute(Command::FileOpen { paths: vec![path] }).unwrap();
+        let install = Command::ModelsInstall { path: dir.path().join("model.safetensors") };
+        let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert!(matches!(e.check(&install), Err(EngineError::NotReady(_))));
+        let download = |model| Command::ModelsDownload { model, accept_terms: true, accept_unread_card: false };
+        assert!(matches!(e.check(&download(DownloadModel::General)), Err(EngineError::NotReady(_))));
+        e.check(&download(DownloadModel::WebPhoto)).unwrap();
+        e.execute(Command::JobCancel { id: job }).unwrap();
+        assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Cancelled));
+        e.check(&install).unwrap();
+
+        // Queue local files so the download worker never contacts a publisher.
+        let files = |model| Command::ModelsInstallFiles { model, paths: vec![dir.path().join("missing")], accept_terms: true };
+        let web = started(e.execute(files(DownloadModel::WebPhoto)));
+        let general = started(e.execute(Command::EnhanceRun { id: None, save: None }));
+        assert!(matches!(e.check(&files(DownloadModel::General)), Err(EngineError::NotReady(_))));
+        e.execute(Command::JobCancel { id: general }).unwrap();
+        e.wait(general, WAIT).unwrap();
+        e.wait(web, WAIT).unwrap();
+        let install = started(e.execute(files(DownloadModel::General)));
+        assert!(matches!(e.execute(Command::EnhanceRun { id: None, save: None }), Err(EngineError::NotReady(_))));
+        e.wait(install, WAIT).unwrap();
     }
 
     #[test]

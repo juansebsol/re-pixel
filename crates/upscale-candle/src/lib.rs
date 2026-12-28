@@ -22,7 +22,7 @@ mod runner;
 
 pub use convert::{ConvertError, Converted, face_pth_to_safetensors, pth_to_safetensors};
 pub use net::ShapeError;
-pub use runner::{LoadedSrvgg, MAX_INPUT_PIXELS, SrvggRunner, check_weights, device, device_label, devices, devices_label};
+pub use runner::{LoadedSrvgg, MAX_INPUT_PIXELS, SrvggLayout, SrvggRunner, check_weights, device, device_label, devices, devices_label};
 
 pub use candle_core::Device;
 use std::sync::Arc;

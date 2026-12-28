@@ -19,13 +19,14 @@
 //! The group norm averages over the whole input, so the output depends on all of it: tiles of this network never join
 //! exactly, and the pipeline blends them (or runs a picture whole when it fits).
 
-use crate::net::NetError;
+use crate::net::{NetError, expect, read};
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use burn::tensor::activation::{mish, sigmoid};
 use burn::tensor::module::{conv2d, interpolate};
 use burn::tensor::ops::{ConvOptions, InterpolateMode, InterpolateOptions};
 use safetensors::{Dtype, SafeTensors};
+use std::path::Path;
 
 /// The group norm's groups, from the published graph (not derivable from the weights).
 const GROUPS: usize = 4;
@@ -65,20 +66,8 @@ pub(crate) struct RealPlksr {
     blocks: Vec<Block>,
     last: Conv,
     dim: usize,
+    pub(crate) bytes_per_pixel: u64,
     pub(crate) scale: usize,
-}
-
-/// One tensor's floats and shape, checked to be 32-bit floats.
-fn read(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<f32>, Vec<usize>), NetError> {
-    let t = st.tensor(name).map_err(|_| NetError::Missing(name.to_owned()))?;
-    if t.dtype() != Dtype::F32 {
-        return Err(NetError::Dtype(name.to_owned()));
-    }
-    Ok((t.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(), t.shape().to_vec()))
-}
-
-fn expect(name: &str, got: &[usize], want: &[usize]) -> Result<(), NetError> {
-    if got == want { Ok(()) } else { Err(NetError::Shape { name: name.to_owned(), got: got.to_vec(), want: want.to_vec() }) }
 }
 
 /// The convolution `prefix.weight` / `prefix.bias` with the weight shape `[out, input, k, k]`, padded to keep size.
@@ -95,9 +84,75 @@ pub(crate) fn conv(st: &SafeTensors<'_>, prefix: &str, out: usize, input: usize,
     })
 }
 
-/// The first dimension of `name`'s shape, or 0.
-fn leading(st: &SafeTensors<'_>, name: &str) -> usize {
-    st.tensor(name).ok().and_then(|t| t.shape().first().copied()).unwrap_or(0)
+/// Only the contiguous blocks and the first output convolution after them run.
+struct Layout {
+    dim: usize,
+    hidden: usize,
+    blocks: usize,
+    last: usize,
+    scale: usize,
+    partial: usize,
+    kernel: usize,
+}
+
+impl Layout {
+    fn read(info: impl Fn(&str) -> Option<(Dtype, Vec<usize>)>) -> Result<Self, NetError> {
+        let leading = |name: &str| info(name).map(|(_, shape)| shape.first().copied().unwrap_or(0));
+        let check = |name: &str, want: &[usize]| {
+            let (dtype, shape) = info(name).ok_or_else(|| NetError::Missing(name.to_owned()))?;
+            if dtype != Dtype::F32 {
+                return Err(NetError::Dtype(name.to_owned()));
+            }
+            expect(name, &shape, want)
+        };
+        let convolution = |name: &str, out, input, k| {
+            check(&format!("{name}.weight"), &[out, input, k, k])?;
+            check(&format!("{name}.bias"), &[out])
+        };
+        let dim = leading("feats.0.weight").unwrap_or(0);
+        let hidden = leading("feats.1.channel_mixer.0.weight").unwrap_or(0);
+        if dim == 0 || hidden == 0 || !dim.is_multiple_of(GROUPS) {
+            return Err(NetError::Missing("feats.1 (a RealPLKSR block)".to_owned()));
+        }
+        let mut index = 2usize;
+        while leading(&format!("feats.{index}.channel_mixer.0.weight")).is_some() {
+            index += 1;
+        }
+        // Dropout can leave gaps before the output convolution.
+        let (last, out) = (index..index + 4)
+            .find_map(|i| leading(&format!("feats.{i}.weight")).map(|out| (i, out)))
+            .ok_or(NetError::Missing("the last convolution".to_owned()))?;
+        let scale = (1..=8).find(|s| 3 * s * s == out).ok_or(NetError::Scale(out))?;
+        let partial = leading("feats.1.lk.conv.weight").unwrap_or(0);
+        let kernel = info("feats.1.lk.conv.weight").and_then(|(_, shape)| shape.get(2).copied()).unwrap_or(0);
+        if partial == 0 || partial > dim || kernel.is_multiple_of(2) {
+            return Err(NetError::Missing("feats.1 (a RealPLKSR block)".to_owned()));
+        }
+        convolution("feats.0", dim, 3, 3)?;
+        for block in 1..index {
+            let p = format!("feats.{block}");
+            convolution(&format!("{p}.channel_mixer.0"), hidden, dim, 3)?;
+            convolution(&format!("{p}.channel_mixer.2"), dim, hidden, 3)?;
+            convolution(&format!("{p}.lk.conv"), partial, partial, kernel)?;
+            convolution(&format!("{p}.attn.f.0"), dim, dim, 3)?;
+            convolution(&format!("{p}.refine"), dim, dim, 1)?;
+            check(&format!("{p}.norm.weight"), &[dim])?;
+            check(&format!("{p}.norm.bias"), &[dim])?;
+        }
+        convolution(&format!("feats.{last}"), out, dim, 3)?;
+        Ok(Self { dim, hidden, blocks: index - 1, last, scale, partial, kernel })
+    }
+
+    fn bytes_per_pixel(&self) -> u64 {
+        (self.dim.max(self.hidden).max(3 * self.scale * self.scale) as u64).saturating_mul(4)
+    }
+}
+
+/// Read just the header when planning tiles, before the GPU runner loads the network.
+pub(crate) fn activation_bytes(weights: &Path, required_scale: Option<usize>) -> Option<u64> {
+    let metadata = crate::net::header(weights)?;
+    let layout = Layout::read(|name| metadata.info(name).map(|t| (t.dtype, t.shape.clone()))).ok()?;
+    required_scale.is_none_or(|s| s == layout.scale).then(|| layout.bytes_per_pixel())
 }
 
 impl RealPlksr {
@@ -110,17 +165,11 @@ impl RealPlksr {
     /// sent to `device`.
     pub(crate) fn from_safetensors(bytes: &[u8], device: &Device) -> Result<RealPlksr, NetError> {
         let st = SafeTensors::deserialize(bytes).map_err(|_| NetError::NotSafetensors)?;
-        let dim = leading(&st, "feats.0.weight");
+        let layout = Layout::read(|name| st.tensor(name).ok().map(|t| (t.dtype(), t.shape().to_vec())))?;
+        let Layout { dim, hidden, blocks: count, last: last_index, scale, partial, kernel } = layout;
         let first = conv(&st, "feats.0", dim, 3, 3, device)?;
-        let hidden = leading(&st, "feats.1.channel_mixer.0.weight");
-        let partial = leading(&st, "feats.1.lk.conv.weight");
-        let kernel = st.tensor("feats.1.lk.conv.weight").ok().and_then(|t| t.shape().get(2).copied()).unwrap_or(0);
-        if dim == 0 || hidden == 0 || partial == 0 || partial > dim || kernel.is_multiple_of(2) || !dim.is_multiple_of(GROUPS) {
-            return Err(NetError::Missing("feats.1 (a RealPLKSR block)".to_owned()));
-        }
         let mut blocks = Vec::new();
-        let mut index = 1;
-        while st.tensor(&format!("feats.{index}.channel_mixer.0.weight")).is_ok() {
+        for index in 1..=count {
             let p = format!("feats.{index}");
             let (scale_name, shift_name) = (format!("{p}.norm.weight"), format!("{p}.norm.bias"));
             let (scale, ss) = read(&st, &scale_name)?;
@@ -137,18 +186,10 @@ impl RealPlksr {
                 norm_shift: Tensor::<1>::from_data(TensorData::new(shift, [dim]), device).reshape([1, dim, 1, 1]),
                 partial,
             });
-            index += 1;
         }
-        // The last convolution follows the blocks, after any layers without weights (a dropout).
-        let last_index =
-            (index..index + 4).find(|i| st.tensor(&format!("feats.{i}.weight")).is_ok()).ok_or(NetError::Missing("the last convolution".to_owned()))?;
-        let out = leading(&st, &format!("feats.{last_index}.weight"));
-        let scale = (1..=8).find(|s| 3 * s * s == out).ok_or(NetError::Scale(out))?;
-        let last = conv(&st, &format!("feats.{last_index}"), out, dim, 3, device)?;
-        if blocks.is_empty() {
-            return Err(NetError::Missing("feats.1 (a RealPLKSR block)".to_owned()));
-        }
-        Ok(RealPlksr { first, blocks, last, dim, scale })
+        let last = conv(&st, &format!("feats.{last_index}"), 3 * scale * scale, dim, 3, device)?;
+        let bytes_per_pixel = layout.bytes_per_pixel();
+        Ok(RealPlksr { first, blocks, last, dim, bytes_per_pixel, scale })
     }
 
     /// `x`: `[1, 3, H, W]` RGB in 0..1. Returns `[1, 3, H·s, W·s]`, not clamped.
@@ -187,4 +228,53 @@ impl RealPlksr {
         let values = y.into_data().try_to_vec::<f32>().ok()?;
         Some(values.into_iter().map(|v| v as u8).collect())
     }
+}
+
+#[test]
+fn padded_header_and_unused_weights_do_not_change_the_mixer_width() {
+    use std::io::Write;
+
+    let mut tensors = serde_json::Map::new();
+    let mut end = 0;
+    let mut add = |name: String, shape: &[usize]| {
+        let start = end;
+        end += shape.iter().product::<usize>() * 4;
+        tensors.insert(name, serde_json::json!({"dtype":"F32", "shape":shape, "data_offsets":[start,end]}));
+    };
+    for (name, out, input, k) in [
+        ("0", 4, 3, 3),
+        ("1.channel_mixer.0", 160, 4, 3),
+        ("1.channel_mixer.2", 4, 160, 3),
+        ("1.lk.conv", 2, 2, 3),
+        ("1.attn.f.0", 4, 4, 3),
+        ("1.refine", 4, 4, 1),
+        ("3", 48, 4, 3),
+        ("99", 8192, 1, 1),
+    ] {
+        add(format!("feats.{name}.weight"), &[out, input, k, k]);
+        add(format!("feats.{name}.bias"), &[out]);
+    }
+    add("feats.1.norm.weight".into(), &[4]);
+    add("feats.1.norm.bias".into(), &[4]);
+    let header = serde_json::to_vec(&tensors).unwrap();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let size = (16 << 20) + 1u64;
+    file.write_all(&size.to_le_bytes()).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&vec![b' '; size as usize - header.len()]).unwrap();
+    file.as_file().set_len(8 + size + end as u64).unwrap();
+    assert_eq!(activation_bytes(file.path(), Some(4)), Some(160 * 4));
+    for name in ["feats.0.bias", "feats.1.norm.weight", "feats.1.lk.conv.weight", "feats.3.bias"] {
+        let mut broken = tensors.clone();
+        let value = broken.remove(name).unwrap();
+        broken.insert("unused".into(), value);
+        let bytes = serde_json::to_vec(&broken).unwrap();
+        let mut other = tempfile::NamedTempFile::new().unwrap();
+        other.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+        other.write_all(&bytes).unwrap();
+        other.as_file().set_len(8 + bytes.len() as u64 + end as u64).unwrap();
+        assert_eq!(activation_bytes(other.path(), Some(4)), None, "{name}");
+    }
+    file.as_file().set_len(8 + size).unwrap();
+    assert_eq!(activation_bytes(file.path(), Some(4)), None);
 }

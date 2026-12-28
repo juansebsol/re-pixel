@@ -399,7 +399,7 @@ impl RePixelApp {
     }
 
     /// Asks the engine again whether upscaling can run.
-    fn refresh_upscale(&mut self) {
+    pub(crate) fn refresh_upscale(&mut self) {
         ModelStatuses { models: self.models, faces: self.faces, denoise: self.denoise, compression: self.compression, dust: self.dust } =
             model_statuses(&mut self.engine);
     }
@@ -578,6 +578,9 @@ impl RePixelApp {
                             self.notice = Some(text);
                         }
                         (_, repixel_core::JobState::Failed { message }) => {
+                            if entry.kind == JobKind::Enhance && self.denoise {
+                                self.refresh_upscale();
+                            }
                             self.say(message);
                             self.last_error = Some(message.clone());
                         }
@@ -637,7 +640,14 @@ impl RePixelApp {
 
     /// Runs `command` on the engine; the one way the interface changes application state.
     pub fn dispatch(&mut self, command: Command) {
+        let reset_denoise = !self.denoise && matches!(command, Command::EnhanceSetDenoise { amount: 100 });
         match self.engine.execute(command) {
+            Ok(_) if reset_denoise => {
+                self.last_error = None;
+                let text = self.tr.t("Denoise reset to 100%");
+                self.say(&text);
+                self.notice = Some(text);
+            }
             Ok(Outcome::Opened { images, skipped }) => {
                 // Images just added show in the image list, which opens for them.
                 if !images.is_empty() {

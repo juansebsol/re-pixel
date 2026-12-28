@@ -9737,6 +9737,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "repixel-gpu"
+version = "0.6.0"
+dependencies = [
+ "burn",
+ "cubecl-environment",
+]
+
+[[package]]
 name = "repixel-image-io"
 version = "0.6.0"
 dependencies = [
@@ -9813,11 +9821,13 @@ dependencies = [
  "craft-ai-engine",
  "craft-ai-features",
  "cubecl-environment",
+ "repixel-gpu",
  "repixel-tiling",
  "repixel-upscale-candle",
  "rten",
  "rten-tensor",
  "safetensors 0.6.2",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -9852,6 +9862,7 @@ dependencies = [
  "craft-ai-features",
  "cubecl-environment",
  "cubecl-wgpu",
+ "repixel-gpu",
  "serde",
  "serde_json",
  "tempfile",

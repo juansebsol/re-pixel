@@ -1057,6 +1057,7 @@ pub(crate) struct Drafts {
     sharpen_of: Option<u8>,
     denoise: Option<f64>,
     denoise_of: Option<u8>,
+    denoise_visible: bool,
     compression: Option<f64>,
     compression_of: Option<u8>,
     /// The fine-detail strength on its slider, and the level it shows.
@@ -1733,6 +1734,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let dust_bytes = app.download_size(DownloadModel::Dust);
     let compression_bytes = app.download_size(DownloadModel::Compression);
     let denoise_ready = app.denoise_ready();
+    let mut denoise_visible = false;
     let denoise_job = latest_download(DownloadModel::General);
     // The General download fetches its model and the denoise weights; with the model there, only the latter come.
     let denoise_bytes = app.download_size(DownloadModel::General).map(|b| if models.first().is_some_and(|m| m.ready) { b / 2 } else { b });
@@ -2087,7 +2089,13 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
 
             let adjustments_help = tr.t("Denoise (General model): 100% removes noise as the model does; lower keeps more of the grain.\nCompression repair: removes JPEG blocks and ringing before enlarging.\nSharpen: lifts fine detail after enlarging; restored faces are not sharpened again.");
             let _ = Section::new(tr.t("Adjustments")).initially_open(false).controls(|ui, _| about(ui, &tr, "Adjustments", &adjustments_help)).show(ui, |ui, _| {
+                denoise_visible = current_model == UpscaleModel::General;
                 // Denoise: the General model's strength, once its denoise weights are installed; shown for it alone.
+                if current_model == UpscaleModel::General && !denoise_ready && denoise < 100
+                    && Button::new(tr.t("Reset denoise to 100%")).enabled(!busy).show(ui).clicked()
+                {
+                    edits.denoise = Some(100);
+                }
                 match (current_model, denoise_ready, &denoise_job) {
                     (UpscaleModel::General, true, _) => {
                         let mut amount = drafts.denoise.unwrap_or(f64::from(denoise));
@@ -2197,6 +2205,11 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                 }
             });
         });
+    if denoise_visible && !drafts.denoise_visible {
+        app.refresh_upscale();
+        ui.ctx().request_repaint();
+    }
+    drafts.denoise_visible = denoise_visible;
     app.drafts = drafts;
     edits.commands.extend(actions);
     apply_edits(app, edits, target);

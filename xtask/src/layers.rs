@@ -7,6 +7,7 @@ use serde_json::Value;
 /// Package name and layer. Lower layers never depend on higher ones.
 pub const TABLE: &[(&str, Layer)] = &[
     ("repixel-core", Layer::L(0)),
+    ("repixel-gpu", Layer::L(0)),
     ("repixel-image-io", Layer::L(1)),
     ("repixel-tiling", Layer::L(1)),
     ("repixel-upscale-candle", Layer::L(1)),

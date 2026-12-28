@@ -17,6 +17,8 @@ pub enum ShapeError {
     Shape { name: String, got: Vec<usize>, want: Vec<usize> },
     #[error("the last layer's {0} output channels are not 3 colours times a square scale")]
     Scale(usize),
+    #[error("{0} contains a non-finite value")]
+    NonFinite(String),
     #[error("{0}")]
     Candle(#[from] candle_core::Error),
 }
@@ -29,10 +31,19 @@ pub(crate) struct Srvgg {
     slopes: Vec<Tensor>,
     /// The enlargement factor.
     pub(crate) scale: usize,
+    pub(crate) features: usize,
 }
 
 fn tensor(tensors: &HashMap<String, Tensor>, name: &str) -> Result<Tensor, ShapeError> {
     tensors.get(name).cloned().ok_or_else(|| ShapeError::Missing(name.to_owned()))
+}
+
+pub(crate) fn finite_f32(tensor: &Tensor, name: &str) -> Result<Tensor, ShapeError> {
+    let tensor = tensor.to_dtype(DType::F32)?;
+    if tensor.flatten_all()?.to_vec1::<f32>()?.iter().any(|x| !x.is_finite()) {
+        return Err(ShapeError::NonFinite(name.to_owned()));
+    }
+    Ok(tensor)
 }
 
 fn expect(name: &str, t: &Tensor, want: &[usize]) -> Result<(), ShapeError> {
@@ -46,6 +57,9 @@ impl Srvgg {
     pub(crate) fn from_tensors(tensors: &HashMap<String, Tensor>, device: &Device) -> Result<Self, ShapeError> {
         let first = tensor(tensors, "body.0.weight")?;
         let features = first.dims().first().copied().unwrap_or(0);
+        if features == 0 {
+            return Err(ShapeError::Missing("body.0.weight channels".to_owned()));
+        }
         expect("body.0.weight", &first, &[features, 3, 3, 3])?;
         let config = Conv2dConfig { padding: 1, ..Conv2dConfig::default() };
         let mut convs = Vec::new();
@@ -54,8 +68,8 @@ impl Srvgg {
         loop {
             let w_name = format!("body.{index}.weight");
             let b_name = format!("body.{index}.bias");
-            let weight = tensor(tensors, &w_name)?.to_dtype(DType::F32)?.to_device(device)?;
-            let bias = tensor(tensors, &b_name)?.to_dtype(DType::F32)?.to_device(device)?;
+            let weight = finite_f32(&tensor(tensors, &w_name)?, &w_name)?.to_device(device)?;
+            let bias = finite_f32(&tensor(tensors, &b_name)?, &b_name)?.to_device(device)?;
             let out = weight.dims().first().copied().unwrap_or(0);
             let input = if index == 0 { 3 } else { features };
             expect(&w_name, &weight, &[out, input, 3, 3])?;
@@ -64,7 +78,7 @@ impl Srvgg {
             let slope_name = format!("body.{}.weight", index + 1);
             match tensors.get(&slope_name) {
                 Some(slope) if slope.dims() == [features] && out == features => {
-                    slopes.push(slope.to_dtype(DType::F32)?.to_device(device)?.reshape((1, features, 1, 1))?);
+                    slopes.push(finite_f32(slope, &slope_name)?.to_device(device)?.reshape((1, features, 1, 1))?);
                     index += 2;
                 }
                 _ => break,
@@ -75,7 +89,7 @@ impl Srvgg {
         if convs.len() != slopes.len() + 1 || convs.len() < 2 {
             return Err(ShapeError::Missing(format!("body.{}.weight (a PReLU)", index + 1)));
         }
-        Ok(Srvgg { convs, slopes, scale })
+        Ok(Srvgg { convs, slopes, scale, features })
     }
 
     /// `x`: `[1, 3, H, W]` RGB in 0..1. Returns `[1, 3, H·s, W·s]`, not clamped.
