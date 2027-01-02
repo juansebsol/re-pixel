@@ -63,7 +63,7 @@ which have no graphics card.
   - **The starter:** the program at the front of the file is the AppImage project's type2-runtime. It contains libfuse (LGPL-2.1),
     so its licence texts are inside the AppImage and its source is a download beside it
     ([decision 0010](../docs/decisions/0010-appimage-starter.md)). The build on x86_64 writes that download,
-    `RePixel-<version>-appimage-starter-source.tar`, for both processors.
+    `RePixel-<version>-appimage-runtime-source.tar`, for both processors.
 - `packaging/linux/test-install.sh` installs the `.deb` with apt and the `.rpm` on Fedora (in a container), runs the
   installed `repixel-cli`, checks the menu entry, icon and description are in place, and removes them. It also
   unpacks the `.tar.gz` and runs it, and runs the AppImage's `repixel-cli` with FUSE, without FUSE, and on Fedora. It checks that the
@@ -96,8 +96,9 @@ which have no graphics card.
    gh release upload v<version> dist/release/RePixel-<version>-arm64.dmg && gh release edit v<version> --notes-file <notes> --draft=false
    ```
 
-Keep `RePixel-<version>-appimage-starter-source.tar` on the release for as long as the AppImage is there: the starter's licence asks
-for it.
+Keep `RePixel-<version>-appimage-runtime-source.tar` on the release for as long as the AppImage is there: the starter's licence asks
+for it. On 0.8.0 the file is called `RePixel-0.8.0-appimage-starter-source.tar`; do not rename it, because the notice inside that
+AppImage gives this name.
 
 Every release needs both AppImages and their `.zsync` files, under the same names as before. The AppImages people already have look
 for those names on the latest release, and find no update if they are missing or renamed.

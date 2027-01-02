@@ -108,7 +108,7 @@ The Windows ARM64 and Linux aarch64 versions have only been tested on GitHub's m
 
 Before you open the `.AppImage`, allow it to run: `chmod +x RePixel-*.AppImage`, or Properties → Executable in your file manager. If it
 says that it cannot be mounted, FUSE is missing: install it (`fuse3`), or start the file with `--appimage-extract-and-run`. The
-`appimage-starter-source` download is source code for developers; you do not need it.
+`appimage-runtime-source` download (`appimage-starter-source` in 0.8.0) is source code for developers; you do not need it.
 
 The apps are not signed with a developer certificate yet, so the first launch asks you to confirm. On macOS, go to
 System Settings → Privacy & Security → Open Anyway. On Windows, choose More info → Run anyway.

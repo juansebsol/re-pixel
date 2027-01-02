@@ -40,7 +40,7 @@ The AppImage's starter. Only the Linux AppImage begins with type2-runtime, relea
 library libfuse 3.15.0, and libfuse and its use are covered by the GNU Lesser General Public License, version 2.1. It also
 contains squashfuse (BSD-2-Clause), zstd (BSD-3-Clause), zlib (Zlib), mimalloc and musl (MIT), and small parts of GCC's libgcc
 (GPL-3.0-or-later WITH GCC-exception-3.1). The AppImage carries every licence text in usr/share/doc/repixel/appimage-starter,
-and the source, libfuse's included, is offered beside it: RePixel-<version>-appimage-starter-source.tar at
+and the source, libfuse's included, is offered beside it: RePixel-<version>-appimage-runtime-source.tar at
 https://github.com/juansebsol/re-pixel/releases. No other RePixel download contains the starter.
 
 AI model weights are downloaded by the user from their publishers and are not distributed with RePixel;

@@ -38,7 +38,8 @@ These are the conditions pull request 155 proposes. They come from reading the l
 
 ## Consequences
 
-- Each release has one more file, about 11 MB: `RePixel-<version>-appimage-starter-source.tar`. It must not be deleted while the
-  AppImage is offered.
+- Each release has one more file, about 11 MB: `RePixel-<version>-appimage-runtime-source.tar`. It must not be deleted while the
+  AppImage is offered. In 0.8.0 it is called `RePixel-0.8.0-appimage-starter-source.tar`, and it keeps that name, because the notice
+  inside that AppImage gives it.
 - The package build depends on a few more downloads. If one disappears or changes, the build stops.
 - If Craft decides against it, the AppImage is dropped or gets another starter. The other Linux packages do not contain it.

@@ -10,7 +10,7 @@
 #   RePixel-<version>-linux-<arch>.AppImage one file that runs without installing
 #   RePixel-<version>-linux-<arch>.AppImage.zsync   what update tools read to download only the changed parts of a new
 #                                           AppImage; it goes on every release beside its AppImage
-#   RePixel-<version>-appimage-starter-source.tar   (on x86_64 only, for both processors) the source of the program that
+#   RePixel-<version>-appimage-runtime-source.tar   (on x86_64 only, for both processors) the source of the program that
 #                                           starts the AppImage; its licence asks for it wherever the AppImage is offered
 #
 # Needs cargo, readelf and objdump (binutils), curl, and nfpm (MIT, https://nfpm.goreleaser.com) for the .deb and the
@@ -99,7 +99,7 @@ fi
 "$stage/usr/bin/repixel-cli" --version
 
 mkdir -p "$dist"
-starter_source="$name-$version-appimage-starter-source.tar"
+starter_source="$name-$version-appimage-runtime-source.tar"
 rm -f "$dist/$base.tar.gz" "$dist/$base.deb" "$dist/$base.rpm" "$dist/$base.AppImage" "$dist/$base.AppImage.zsync" \
   "$dist/$starter_source"
 

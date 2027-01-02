@@ -92,7 +92,7 @@ done
 rm -rf "$scratch"
 # package.sh writes the source once, on x86_64. Listed first, since grep -q would cut tar off while it writes.
 if [[ "$appimage" = *-x86_64.AppImage ]]; then
-  source_files="$(tar -tf "$(one '*-appimage-starter-source.tar')")"
+  source_files="$(tar -tf "$(one '*-appimage-runtime-source.tar')")"
   grep -q '/fuse-.*\.tar' <<<"$source_files" || { echo "error: the starter's source has no libfuse" >&2; exit 1; }
 fi
 

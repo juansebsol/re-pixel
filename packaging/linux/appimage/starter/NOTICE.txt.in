@@ -27,7 +27,7 @@ The source
 
 The source of this program, libfuse and the change to it included, is offered at the same place as the AppImage:
 
-  RePixel-@VERSION@-appimage-starter-source.tar
+  RePixel-@VERSION@-appimage-runtime-source.tar
   https://github.com/juansebsol/re-pixel/releases/tag/v@VERSION@
 
 It holds this notice, the licence texts and:
